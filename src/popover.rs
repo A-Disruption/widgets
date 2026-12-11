@@ -1188,8 +1188,8 @@ mod tests {
                         .width(Length::Fixed(120.0))
                         .height(Length::Fixed(30.0)),
                     container(text("Tip")).padding(5),
-                    tooltip::Position::Bottom,
-                ),
+                )
+                .position(tooltip::Position::Bottom),
             ]
             .boxed()
         }
