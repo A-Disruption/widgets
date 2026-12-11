@@ -1533,7 +1533,7 @@ dependencies = [
 [[package]]
 name = "material_theme"
 version = "0.1.0"
-source = "git+https://github.com/A-Disruption/material_theme#40703e2bf1e7951e02faf5c8d64f52dd2a0161ad"
+source = "git+https://github.com/A-Disruption/material_theme#05e16c09dcff504995544ea093c06fafd84a4286"
 dependencies = [
  "iced",
  "material-colors",
