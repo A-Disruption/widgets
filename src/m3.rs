@@ -357,68 +357,21 @@ pub mod tree {
 
 #[cfg(feature = "date_picker")]
 pub mod date_picker {
-    use iced::{Border, Theme};
-    use material_theme::tokens::{elevation, shape, state};
-    use material_theme::{scheme_for, with_alpha};
+    use iced::Theme;
 
-    use crate::date_picker::{Status, Style};
+    use crate::date_picker::Style;
 
     /// M3 styling for [`crate::date_picker`].
     ///
-    /// Follows the M3 date picker: a 28dp `surface_container_high` dialog at
-    /// level-3 elevation, `primary` / `on_primary` for the selected day,
-    /// `secondary_container` for the days between two endpoints, and the time
-    /// field's active segment on `primary_container`.
-    pub fn material(theme: &Theme, _status: Status) -> Style {
-        let s = scheme_for(theme);
-
+    /// The picker is a [`crate::layer`] window holding a [`crate::calendar`]
+    /// and a [`crate::time_picker`], so it is styled as the M3 versions of
+    /// those three: the dialog surface, the calendar's day grid and the time
+    /// wheels.
+    pub fn material(theme: &Theme) -> Style {
         Style {
-            background: s.surface_container_high,
-            border: Border {
-                color: s.outline_variant,
-                width: 1.0,
-                radius: shape::EXTRA_LARGE.into(),
-            },
-            shadow: elevation(&s, 3),
-
-            // M3 keeps the headline on the dialog container rather than
-            // giving it a fill of its own.
-            header_background: s.surface_container_high,
-            header_text_color: s.on_surface_variant,
-
-            text_color: s.on_surface,
-            dim_text_color: s.on_surface_variant,
-
-            // Today is an outlined cell in M3; with no outline field to set,
-            // the tint carries it.
-            today_background: with_alpha(s.primary, state::HOVER),
-            today_text_color: s.primary,
-
-            selected_background: s.primary,
-            selected_text_color: s.on_primary,
-            range_background: s.secondary_container,
-
-            // Day cells are circular.
-            hover_border: Border {
-                color: s.outline,
-                width: 1.0,
-                radius: shape::FULL.into(),
-            },
-
-            arrow_color: s.on_surface_variant,
-            arrow_hover_background: with_alpha(s.on_surface, state::HOVER),
-
-            footer_button_text_color: s.primary,
-            footer_button_hover_background: with_alpha(s.primary, state::HOVER),
-
-            time_background: s.surface_container_highest,
-            time_border: Border {
-                color: s.outline,
-                width: 1.0,
-                radius: shape::EXTRA_SMALL.into(),
-            },
-            time_active_background: s.primary_container,
-            time_active_text_color: s.on_primary_container,
+            surface: super::layer::material(theme),
+            calendar: super::calendar::material(theme),
+            time_picker: super::time_picker::material(theme),
         }
     }
 }

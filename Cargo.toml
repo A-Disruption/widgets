@@ -53,7 +53,8 @@ toast = ["anchor", "animation", "lucide"]
 tree = ["lucide"]
 color_picker_two = []
 collapsible = ["lucide"]
-date_picker = ["dep:chrono"]
+# A date picker window, built from `calendar`, `time_picker` and `layer`.
+date_picker = ["dep:chrono", "calendar", "time_picker", "layer"]
 # An inline calendar for one date, a range or several dates.
 calendar = ["dep:chrono", "lucide"]
 # An inline scroll-wheel time picker, for one time or a range.

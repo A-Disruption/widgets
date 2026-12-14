@@ -1,10 +1,25 @@
-﻿//! Calendar / date-picker overlay widget for iced 0.14.
+//! A date picker dialog: a calendar, an optional time picker and a pair of
+//! shortcuts, in a window that floats over the page.
 //!
-//! The user controls open/close externally by passing `is_open: bool`.
-//! Supports single date and date-range selection with an optional time picker.
+//! A [`DatePicker`] is a composition of this crate's own widgets rather than a
+//! drawing of its own: [`calendar`] for the days, [`time_picker`] for the
+//! time, and a [`layer`] for the window. It positions, animates, drags and
+//! dismisses exactly the way those do. For a picker docked under a field
+//! instead, put a [`calendar`] in a [`popover`](crate::popover) directly.
+//!
+//! The application decides when it is open, and owns the selection: pass the
+//! current one in, and store what [`DatePicker::on_change`] reports. One thing
+//! the picker keeps to itself is a half-picked range: the first click of a
+//! range is shown but not reported, and the second click reports the whole
+//! range — so an application that only ever stores complete ranges works.
+//!
+//! The window has a title bar to drag it by and a close button. Pressing
+//! outside it or hitting Escape closes it too; all three report through
+//! [`DatePicker::on_close`].
 //!
 //! # Example
 //! ```no_run
+//! use iced::Widget as _;
 //! use widgets::date_picker::{date_picker, DateSelection};
 //!
 //! #[derive(Clone)]
@@ -16,50 +31,37 @@
 //! let picker_open = true;
 //! let selection = DateSelection::single();
 //!
-//! let _picker = date_picker::<Message, iced::Theme, iced::Renderer>(
-//!     picker_open,
-//!     selection,
-//! )
+//! let _picker: iced::Element<'_, Message> = date_picker(picker_open, selection)
 //!     .on_change(Message::DateChanged)
 //!     .on_close(|| Message::ClosePicker)
-//!     .show_time();
+//!     .show_time()
+//!     .boxed();
 //! ```
+//!
+//! [`calendar`]: crate::calendar
+//! [`time_picker`]: crate::time_picker
+//! [`layer`]: crate::layer
 
-#![allow(clippy::too_many_arguments)]
+use std::rc::Rc;
 
-use chrono::{Datelike, Local, NaiveDate};
-use iced::{
-    Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector,
-    advanced::{
-        Layout, Overlay, Shell, Widget,
-        layout::Limits,
-        overlay, renderer,
-        widget::{self, tree::Tree},
-    },
-    alignment::Vertical,
-    keyboard, mouse, touch,
-    widget::text,
-};
-use std::marker::PhantomData;
+use chrono::{Local, NaiveDate, Timelike};
+use iced::advanced::shell::{self, Shell};
+use iced::advanced::widget::{self, Operation, tree::Tree};
+use iced::advanced::{Layout, Widget, layout, overlay, renderer};
+use iced::widget::{button, column, container, row, space, text};
+use iced::Widget as _;
+use iced::{Element, Event, Length, Point, Rectangle, Size, Theme, Vector, event, mouse};
+
+use crate::calendar::{self, DateRange};
+use crate::layer::{self, Anchor};
+use crate::time_picker;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 pub use chrono::NaiveDate as Date;
 pub use chrono::NaiveDateTime as DateTime;
 pub use chrono::NaiveTime as Time;
 
-// ── Layout constants ─────────────────────────────────────────────────────────
-const OVERLAY_WIDTH: f32 = 280.0;
-const HEADER_HEIGHT: f32 = 44.0;
-const DOW_HEIGHT: f32 = 28.0;
-const GRID_HEIGHT: f32 = 180.0; // 6 rows × 30 px
-const TIME_HEIGHT: f32 = 48.0;
-const FOOTER_HEIGHT: f32 = 40.0;
-const INNER_PAD: f32 = 8.0;
-const ANCHOR_SIZE: f32 = 1.0;
-const HEADER_TITLE_FONT_SIZE: f32 = 14.0;
-const HEADER_TITLE_HIT_PADDING_X: f32 = 12.0;
-const HEADER_TITLE_HIT_HEIGHT: f32 = 30.0;
-const TIME_DRAG_STEP_PX: f32 = 8.0;
+type Renderer = iced::Renderer;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -95,6 +97,7 @@ impl DateSelection {
     /// Creates a range selection with start and end dates (auto-sorted).
     pub fn with_range(a: NaiveDate, b: NaiveDate) -> Self {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
+
         Self::Range {
             start: Some(start),
             end: Some(end),
@@ -122,30 +125,22 @@ impl DateSelection {
         }
     }
 
-    fn clear(&mut self) {
+    /// An empty selection of the same kind.
+    fn cleared(&self) -> Self {
         match self {
-            Self::Single(d) => *d = None,
-            Self::Range { start, end } => {
-                *start = None;
-                *end = None;
-            }
+            Self::Single(_) => Self::single(),
+            Self::Range { .. } => Self::range(),
         }
     }
 }
 
-/// Time selection stored as 24 h values, displayed as 12 h AM/PM.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Time selection stored as 24 h values.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TimeSelection {
     /// Hour in the range 0..=23.
     pub hour: u32,
     /// Minute in the range 0..=59.
     pub minute: u32,
-}
-
-impl Default for TimeSelection {
-    fn default() -> Self {
-        Self { hour: 0, minute: 0 }
-    }
 }
 
 impl TimeSelection {
@@ -155,2923 +150,792 @@ impl TimeSelection {
             minute: minute.min(59),
         }
     }
+
+    fn to_time(self) -> Time {
+        Time::from_hms_opt(self.hour, self.minute, 0).unwrap_or_default()
+    }
+
+    fn from_time(time: Time) -> Self {
+        Self::new(time.hour(), time.minute())
+    }
+}
+
+/// The appearance of a [`DatePicker`]: one style for each widget it is made of.
+#[derive(Debug, Clone, Copy)]
+pub struct Style {
+    /// The window.
+    pub surface: layer::Style,
+    /// The calendar inside it.
+    pub calendar: calendar::Style,
+    /// The time picker, when [`DatePicker::show_time`] is on.
+    pub time_picker: time_picker::Style,
+}
+
+/// A styling function for a [`DatePicker`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
+
+/// The default style: each part's own default.
+pub fn default(theme: &Theme) -> Style {
+    Style {
+        surface: layer::default(theme),
+        calendar: calendar::default(theme),
+        time_picker: time_picker::default(theme),
+    }
 }
 
 // ── Constructor ───────────────────────────────────────────────────────────────
 
-/// Creates a [`DatePicker`] overlay widget.
+/// Creates a [`DatePicker`].
 ///
-/// - `is_open`: the caller decides when the overlay is visible.
-/// - `selection`: the initial selected date or range.
-pub fn date_picker<'a, Message, Theme, Renderer>(
-    is_open: bool,
-    selection: DateSelection,
-) -> DatePicker<'a, Message, Theme, Renderer>
+/// - `is_open`: the caller decides when the window is visible.
+/// - `selection`: the current date or range.
+pub fn date_picker<'a, Message>(is_open: bool, selection: DateSelection) -> DatePicker<'a, Message>
 where
-    Theme: Catalog,
-    Renderer: iced::advanced::text::Renderer,
+    Message: Clone + 'a,
 {
     DatePicker::new(is_open, selection)
 }
 
-// ── Widget struct ─────────────────────────────────────────────────────────────
+// ── Widget ────────────────────────────────────────────────────────────────────
 
-/// A tiny invisible anchor widget that shows a calendar overlay when `is_open`.
-pub struct DatePicker<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer>
-where
-    Theme: Catalog,
-    Renderer: iced::advanced::text::Renderer,
-{
-    is_open: bool,
+/// What the inner widgets report. Translated into the application's messages
+/// by [`Callbacks::translate`].
+#[derive(Debug, Clone)]
+enum Internal {
+    Day(NaiveDate),
+    Range(DateRange),
+    Time(Time),
+    Today,
+    Clear,
+    Close,
+}
+
+/// The application's side of the picker: what it passed in and what it wants
+/// to hear.
+struct Callbacks<'a, Message> {
     selection: DateSelection,
     time: TimeSelection,
-    show_time: bool,
-    position: Option<Point>,
     on_change: Option<Box<dyn Fn(DateSelection) -> Message + 'a>>,
     on_change_with_time: Option<Box<dyn Fn(DateSelection, TimeSelection) -> Message + 'a>>,
     on_close: Option<Box<dyn Fn() -> Message + 'a>>,
     on_today: Option<Box<dyn Fn(NaiveDate) -> Message + 'a>>,
-    class: Theme::Class<'a>,
-    _renderer: PhantomData<Renderer>,
 }
 
-impl<'a, Message, Theme, Renderer> DatePicker<'a, Message, Theme, Renderer>
+/// What the picker remembers between frames.
+#[derive(Debug, Default)]
+struct State {
+    /// The first day of a range whose second has not been picked yet.
+    anchor: Option<NaiveDate>,
+    /// A time the wheels moved to, for an application that does not store it.
+    time: Option<TimeSelection>,
+    /// The time the application last passed in; a new one replaces `time`.
+    app_time: TimeSelection,
+}
+
+/// A date picker window. See the [module docs](self).
+pub struct DatePicker<'a, Message> {
+    is_open: bool,
+    show_time: bool,
+    position: Option<Point>,
+    title: Option<String>,
+    style: Rc<dyn Fn(&Theme) -> Style + 'a>,
+    callbacks: Callbacks<'a, Message>,
+    content: Element<'a, Internal, Theme, Renderer>,
+}
+
+impl<'a, Message> DatePicker<'a, Message>
 where
-    Theme: Catalog,
-    Renderer: iced::advanced::text::Renderer,
+    Message: Clone + 'a,
 {
     pub fn new(is_open: bool, selection: DateSelection) -> Self {
-        Self {
+        let mut picker = Self {
             is_open,
-            selection,
-            time: TimeSelection::default(),
             show_time: false,
             position: None,
-            on_change: None,
-            on_change_with_time: None,
-            on_close: None,
-            on_today: None,
-            class: Theme::default(),
-            _renderer: PhantomData,
-        }
+            title: None,
+            style: Rc::new(default),
+            callbacks: Callbacks {
+                selection,
+                time: TimeSelection::default(),
+                on_change: None,
+                on_change_with_time: None,
+                on_close: None,
+                on_today: None,
+            },
+            content: space::horizontal().width(0).boxed(),
+        };
+
+        picker.rebuild(&State::default());
+        picker
     }
 
-    /// Sets the initial time when `show_time()` is enabled.
+    /// Sets the time shown when [`show_time`](Self::show_time) is on.
     pub fn initial_time(mut self, time: TimeSelection) -> Self {
-        self.time = time;
+        self.callbacks.time = time;
+        self.rebuild(&State::default());
         self
     }
 
-    /// Callback fired when the user selects a date (or completes a range).
+    /// Reports a picked date, or a completed range.
     pub fn on_change(mut self, f: impl Fn(DateSelection) -> Message + 'a) -> Self {
-        self.on_change = Some(Box::new(f));
+        self.callbacks.on_change = Some(Box::new(f));
         self
     }
 
-    /// Like [`on_change`] but also receives the current time selection.
+    /// Like [`on_change`](Self::on_change), with the time; also reports when
+    /// only the time changes. Takes precedence over `on_change`.
     pub fn on_change_with_time(
         mut self,
         f: impl Fn(DateSelection, TimeSelection) -> Message + 'a,
     ) -> Self {
-        self.on_change_with_time = Some(Box::new(f));
+        self.callbacks.on_change_with_time = Some(Box::new(f));
         self
     }
 
-    /// Callback fired when the user clicks the **Close** button.
+    /// Reports that the user closed the window: its close button, a press
+    /// outside it, or Escape.
     pub fn on_close(mut self, f: impl Fn() -> Message + 'a) -> Self {
-        self.on_close = Some(Box::new(f));
+        self.callbacks.on_close = Some(Box::new(f));
         self
     }
 
-    /// Callback fired when the user clicks the **Today** button after selecting today's date.
+    /// Reports that the user pressed **Today**, after the change it made.
     pub fn on_today(mut self, f: impl Fn(NaiveDate) -> Message + 'a) -> Self {
-        self.on_today = Some(Box::new(f));
+        self.callbacks.on_today = Some(Box::new(f));
         self
     }
 
-    /// Adds an AM/PM + hour/minute row below the calendar grid.
+    /// Adds a time picker under the calendar.
     pub fn show_time(mut self) -> Self {
         self.show_time = true;
+        self.rebuild(&State::default());
         self
     }
 
-    /// Overrides the overlay's top-left position (default: viewport-centered).
+    /// Opens the window with its top-left corner here, rather than centred.
     pub fn position(mut self, position: Point) -> Self {
         self.position = Some(position);
+        self.rebuild(&State::default());
         self
     }
 
-    /// Sets the style via a closure.
-    pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
-    where
-        Theme::Class<'a>: From<StyleFn<'a, Theme>>,
-    {
-        self.class = Theme::Class::from(Box::new(style) as StyleFn<'a, Theme>);
+    /// Sets the window title. Defaults to "Select a date", or "Select a date
+    /// and time" with [`show_time`](Self::show_time).
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self.rebuild(&State::default());
         self
     }
 
-    /// Sets the style via a class token.
-    pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
-        self.class = class.into();
+    /// Sets the style.
+    pub fn style(mut self, style: impl Fn(&Theme) -> Style + 'a) -> Self {
+        self.style = Rc::new(style);
+        self.rebuild(&State::default());
         self
     }
-}
 
-// ── Internal state ────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-struct State {
-    /// Month currently shown (1..=12).
-    view_month: u32,
-    /// Year currently shown.
-    view_year: i32,
-    /// Active picker view.
-    view_mode: PickerView,
-    /// Day cell under the cursor (for hover highlight and range preview).
-    hovered_date: Option<NaiveDate>,
-    /// First click in range mode — the uncommitted start.
-    range_anchor: Option<NaiveDate>,
-    /// Current time value.
-    time: TimeSelection,
-    /// Focused time field for typed entry.
-    time_focus: Option<TimeField>,
-    /// Digits typed into the focused time field.
-    time_input: String,
-    /// Time field currently pressed and waiting to become a drag.
-    time_press: Option<TimeField>,
-    /// Which time spinner is being dragged.
-    time_drag: Option<TimeField>,
-    time_drag_start_y: f32,
-    time_drag_start_value: u32,
-    /// Overlay window drag.
-    is_dragging: bool,
-    drag_offset: Vector,
-    /// Overlay top-left in viewport coordinates.
-    overlay_position: Point,
-    /// Last known viewport size (updated on window resize).
-    viewport_size: Size,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TimeField {
-    Hour,
-    Minute,
-}
-
-impl TimeField {
-    fn next(self) -> Self {
-        match self {
-            Self::Hour => Self::Minute,
-            Self::Minute => Self::Hour,
-        }
-    }
-
-    fn previous(self) -> Self {
-        self.next()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PickerView {
-    Days,
-    Months,
-    Years,
-}
-
-impl PickerView {
-    fn next(self) -> Self {
-        match self {
-            Self::Days => Self::Months,
-            Self::Months => Self::Years,
-            Self::Years => Self::Days,
-        }
-    }
-}
-
-impl State {
-    fn new(selection: &DateSelection, initial_time: TimeSelection) -> Self {
+    /// Builds the window from the current settings and `state`.
+    fn rebuild(&mut self, state: &State) {
+        let style = &self.style;
         let today = Local::now().date_naive();
-        let nav = selection.date().unwrap_or(today);
-        Self {
-            view_month: nav.month(),
-            view_year: nav.year(),
-            view_mode: PickerView::Days,
-            hovered_date: None,
-            range_anchor: None,
-            time: initial_time,
-            time_focus: None,
-            time_input: String::new(),
-            time_press: None,
-            time_drag: None,
-            time_drag_start_y: 0.0,
-            time_drag_start_value: 0,
-            is_dragging: false,
-            drag_offset: Vector::ZERO,
-            overlay_position: Point::ORIGIN,
-            viewport_size: Size::new(1920.0, 1080.0),
+
+        let days: Element<'a, Internal, Theme, Renderer> = match &self.callbacks.selection {
+            DateSelection::Single(date) => calendar::calendar(*date, Internal::Day)
+                .today(today)
+                .style({
+                    let style = style.clone();
+                    move |theme| style(theme).calendar
+                })
+                .boxed(),
+            DateSelection::Range { start, end } => {
+                let value = match (state.anchor, start) {
+                    (Some(anchor), _) => Some(DateRange::starting(anchor)),
+                    (None, Some(start)) => Some(DateRange {
+                        start: *start,
+                        end: *end,
+                    }),
+                    (None, None) => None,
+                };
+
+                calendar::range(value, Internal::Range)
+                    .today(today)
+                    .style({
+                        let style = style.clone();
+                        move |theme| style(theme).calendar
+                    })
+                    .boxed()
+            }
+        };
+
+        let mut body = column![days].spacing(12);
+
+        if self.show_time {
+            let time = state.time.unwrap_or(self.callbacks.time);
+
+            body = body.push(
+                container(
+                    time_picker::time_picker(Some(time.to_time()), Internal::Time).style({
+                        let style = style.clone();
+                        move |theme| style(theme).time_picker
+                    }),
+                )
+                .center_x(Length::Fill)
+                .boxed(),
+            );
+        }
+
+        let shortcut = |label: &'static str, message: Internal| {
+            button(text(label).size(13))
+                .padding([4, 10])
+                .style(button::text)
+                .on_press(message)
+        };
+
+        body = body.push(
+            row![
+                space::horizontal().boxed(),
+                shortcut("Clear", Internal::Clear).boxed(),
+                shortcut("Today", Internal::Today).boxed(),
+            ]
+            .boxed(),
+        );
+
+        let title = self.title.clone().unwrap_or_else(|| {
+            if self.show_time {
+                "Select a date and time".to_owned()
+            } else {
+                "Select a date".to_owned()
+            }
+        });
+
+        let mut window = layer::layer(body)
+            .open(self.is_open)
+            .anchor(Anchor::Center)
+            .title(title)
+            .draggable(true)
+            .padding(12.0)
+            .dismiss_on_escape(true)
+            .dismiss_on_outside_press(true)
+            .on_dismiss(Internal::Close)
+            .style({
+                let style = style.clone();
+                move |theme| style(theme).surface
+            });
+
+        if let Some(position) = self.position {
+            window = window.at(position);
+        }
+
+        self.content = window.boxed();
+    }
+}
+
+impl<Message> Callbacks<'_, Message> {
+    /// The time the picker shows: the one the user moved to, if any.
+    fn current_time(&self, state: &State) -> TimeSelection {
+        state.time.unwrap_or(self.time)
+    }
+
+    /// Reports a new selection through whichever callback is set.
+    fn change(&self, selection: DateSelection, state: &State) -> Option<Message> {
+        if let Some(on_change) = &self.on_change_with_time {
+            Some(on_change(selection, self.current_time(state)))
+        } else {
+            self.on_change.as_ref().map(|on_change| on_change(selection))
+        }
+    }
+
+    /// Turns what an inner widget reported into the application's messages,
+    /// updating `state` on the way.
+    ///
+    /// Returns whether `state` changed, which needs the window rebuilt.
+    fn translate(&self, message: Internal, state: &mut State, out: &mut Vec<Message>) -> bool {
+        match message {
+            Internal::Day(date) => {
+                out.extend(self.change(DateSelection::with_date(date), state));
+                false
+            }
+            Internal::Range(range) => match range.end {
+                Some(end) => {
+                    state.anchor = None;
+                    out.extend(self.change(DateSelection::with_range(range.start, end), state));
+                    true
+                }
+                // The first click of a range is the picker's own business
+                // until the second one completes it.
+                None => {
+                    state.anchor = Some(range.start);
+                    true
+                }
+            },
+            Internal::Time(time) => {
+                let time = TimeSelection::from_time(time);
+                state.time = Some(time);
+
+                if let Some(on_change) = &self.on_change_with_time {
+                    out.push(on_change(self.selection.clone(), time));
+                }
+
+                true
+            }
+            Internal::Today => {
+                let today = Local::now().date_naive();
+                let selection = if self.selection.is_range() {
+                    DateSelection::with_range(today, today)
+                } else {
+                    DateSelection::with_date(today)
+                };
+
+                state.anchor = None;
+                out.extend(self.change(selection, state));
+                out.extend(self.on_today.as_ref().map(|on_today| on_today(today)));
+                true
+            }
+            Internal::Clear => {
+                state.anchor = None;
+                out.extend(self.change(self.selection.cleared(), state));
+                true
+            }
+            Internal::Close => {
+                state.anchor = None;
+                out.extend(self.on_close.as_ref().map(|on_close| on_close()));
+                true
+            }
         }
     }
 }
 
-// ── Widget trait ──────────────────────────────────────────────────────────────
+/// Runs `f` against a private bus for the inner widgets, then hands their
+/// effects to `shell` and their messages to `callbacks`.
+///
+/// `Shell::merge` would do the first half, but it maps every message, and
+/// some of the inner ones — the first click of a range, a time with no
+/// `on_change_with_time` — have no message to become.
+fn forward<Message>(
+    shell: &mut Shell<'_, Message>,
+    callbacks: &Callbacks<'_, Message>,
+    state: &mut State,
+    f: impl FnOnce(&mut Shell<'_, Internal>),
+) {
+    let mut bus = shell::Bus::new();
+    let mut local = shell.local(&mut bus);
 
-impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for DatePicker<'a, Message, Theme, Renderer>
+    f(&mut local);
+
+    shell.invalidate(local.invalidation());
+    shell.request_redraw_at(local.redraw_request());
+    shell.input_method_mut().merge(local.input_method());
+
+    if local.event_status() == event::Status::Captured {
+        shell.capture_event();
+    }
+
+    drop(local);
+
+    let mut messages = Vec::new();
+    let mut changed = false;
+
+    for (message, _receipt) in bus.drain() {
+        changed |= callbacks.translate(message, state, &mut messages);
+    }
+
+    for message in messages {
+        shell.publish(message);
+    }
+
+    if changed {
+        // The window shows `state`; have the application's view run again so
+        // `diff` rebuilds it.
+        shell.invalidate_widgets();
+        shell.request_redraw();
+    }
+}
+
+impl<'a, Message> Widget<Message, Theme, Renderer> for DatePicker<'a, Message>
 where
     Message: Clone + 'a,
-    Theme: Catalog,
-    Renderer: iced::advanced::text::Renderer,
 {
     fn tag(&self) -> widget::tree::Tag {
         widget::tree::Tag::of::<State>()
     }
 
     fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(State::new(&self.selection, self.time))
+        widget::tree::State::new(State {
+            app_time: self.callbacks.time,
+            ..State::default()
+        })
     }
 
     fn diff(&mut self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State>();
-        // Sync view to newly-passed selection when the widget is updated externally
-        // (e.g. the parent sets a new date). Only when overlay is closed to avoid
-        // disrupting in-progress navigation.
-        if state.overlay_position == Point::ORIGIN {
-            let today = Local::now().date_naive();
-            let nav = self.selection.date().unwrap_or(today);
-            state.view_month = nav.month();
-            state.view_year = nav.year();
-            state.view_mode = PickerView::Days;
-            state.time = self.time;
+
+        // A time the application passes in wins over one the wheels moved to.
+        if state.app_time != self.callbacks.time {
+            state.app_time = self.callbacks.time;
+            state.time = None;
         }
+
+        // A closed picker forgets a half-picked range.
+        if !self.is_open {
+            state.anchor = None;
+        }
+
+        self.rebuild(state);
+
+        tree.diff_children(std::slice::from_mut(&mut self.content));
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(ANCHOR_SIZE), Length::Fixed(ANCHOR_SIZE))
+        self.content.size()
     }
 
-    fn layout(&mut self, tree: &mut Tree, _renderer: &Renderer, _limits: &Limits) {
-        tree.size = Size::new(ANCHOR_SIZE, ANCHOR_SIZE);
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) {
+        self.content
+            .layout(&mut tree.children[0], renderer, limits);
+
+        tree.size = tree.children[0].size;
     }
 
     fn draw(
         &self,
-        _state: &Tree,
-        _renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        _layout: Layout,
-        _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
     ) {
-        // Invisible anchor — nothing drawn here.
+        let (layout, tree) = layout.iter(&tree.children).next().unwrap();
+
+        self.content
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let (layout, tree) = layout.iter_mut(&mut tree.children).next().unwrap();
+
+        self.content
+            .operate(tree, layout, viewport, renderer, operation);
     }
 
     fn update(
         &mut self,
-        state: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
-        _layout: Layout,
-        _cursor: mouse::Cursor,
-        _renderer: &Renderer,
-        _shell: &mut Shell<'_, Message>,
-        _viewport: &Rectangle,
+        layout: Layout,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
     ) {
-        let s = state.state.downcast_mut::<State>();
-        if let Event::Window(iced::window::Event::Opened { size, .. })
-        | Event::Window(iced::window::Event::Resized(size)) = event
-        {
-            s.viewport_size = Size::new(size.width, size.height);
-        }
+        let Tree {
+            state, children, ..
+        } = tree;
+        let state = state.downcast_mut::<State>();
+        let (layout, child) = layout.iter_mut(children).next().unwrap();
+        let content = &mut self.content;
+
+        forward(shell, &self.callbacks, state, |local| {
+            content
+                .update(child, event, layout, cursor, renderer, local, viewport);
+        });
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let (layout, tree) = layout.iter(&tree.children).next().unwrap();
+
+        self.content
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
     }
 
     fn overlay<'b>(
         &'b mut self,
-        state: &'b mut Tree,
-        _layout: Layout,
-        _renderer: &Renderer,
+        tree: &'b mut Tree,
+        layout: Layout,
+        renderer: &Renderer,
         viewport: &Rectangle,
-        _translation: Vector,
+        translation: Vector,
         window: Size,
     ) -> Vec<overlay::Element<'b, Message, Theme, Renderer>> {
-        let s = state.state.downcast_mut::<State>();
+        let Tree {
+            state, children, ..
+        } = tree;
+        let state = state.downcast_mut::<State>();
+        let (layout, child) = layout.iter_mut(children).next().unwrap();
 
-        if !self.is_open {
-            // Reset so the next open re-centers.
-            s.overlay_position = Point::ORIGIN;
-            s.range_anchor = None;
-            s.time_focus = None;
-            s.time_input.clear();
-            s.time_press = None;
-            s.time_drag = None;
-            return Vec::new();
-        }
+        let overlays = self
+            .content
+            .overlay(child, layout, renderer, viewport, translation, window);
 
-        // First frame after opening: initialise position and view.
-        if s.overlay_position == Point::ORIGIN {
-            let today = Local::now().date_naive();
-            let nav = self.selection.date().unwrap_or(today);
-            s.view_month = nav.month();
-            s.view_year = nav.year();
-            s.view_mode = PickerView::Days;
-            s.time = self.time;
-            s.time_focus = None;
-            s.time_input.clear();
-            s.time_press = None;
-            s.time_drag = None;
-
-            let ov = overlay_size(self.show_time);
-            s.overlay_position = self.position.unwrap_or_else(|| {
-                Point::new(
-                    ((viewport.width - ov.width) / 2.0).max(0.0),
-                    ((viewport.height - ov.height) / 2.0).max(0.0),
-                )
-            });
-        }
-
-        s.viewport_size = window;
-
-        let viewport_size = s.viewport_size;
-        let show_time = self.show_time;
-        let layout = Layout::new(overlay_size(show_time)).move_to(s.overlay_position);
-
-        vec![
-            DatePickerOverlay {
-                layout,
-                state: s,
-                selection: &mut self.selection,
-                on_change: &self.on_change,
-                on_change_with_time: &self.on_change_with_time,
-                on_close: &self.on_close,
-                on_today: &self.on_today,
-                show_time,
-                class: &self.class,
-                viewport_size,
-                _renderer: PhantomData,
-            }
-            .into_overlay(),
-        ]
+        wrap(overlays, &self.callbacks, state)
     }
 }
 
-impl<'a, Message, Theme, Renderer> iced::advanced::widget::Meta
-    for DatePicker<'a, Message, Theme, Renderer>
+impl<Message> widget::Meta for DatePicker<'_, Message> {}
+
+/// Wraps the inner overlays so what they report is translated too.
+///
+/// The window — and so the calendar, the time picker and the shortcuts — is
+/// drawn in the layer's overlay, so this is where nearly every message comes
+/// from. All the overlays share the one `state`, which is why it is shared
+/// through a `RefCell` rather than handed out by `&mut`.
+fn wrap<'b, Message>(
+    overlays: Vec<overlay::Element<'b, Internal, Theme, Renderer>>,
+    callbacks: &'b Callbacks<'_, Message>,
+    state: &'b mut State,
+) -> Vec<overlay::Element<'b, Message, Theme, Renderer>>
 where
-    Theme: Catalog,
-    Renderer: iced::advanced::text::Renderer,
+    Message: 'b,
 {
+    let state = Rc::new(std::cell::RefCell::new(state));
+
+    overlays
+        .into_iter()
+        .map(|inner| {
+            overlay::Element::new(Box::new(Translated {
+                inner,
+                callbacks,
+                state: state.clone(),
+            }))
+        })
+        .collect()
 }
 
-// ── Overlay struct ────────────────────────────────────────────────────────────
-//
-// 'r = borrow/reference lifetime (the overlay element's lifetime)
-// 'w = widget data lifetime (the 'a from DatePicker<'w, ...>)
-
-struct DatePickerOverlay<'r, 'w, Message, Theme, Renderer>
-where
-    Theme: Catalog,
-    Renderer: iced::advanced::text::Renderer,
-{
-    /// Where the overlay sits, at its fixed size.
-    layout: Layout,
-    state: &'r mut State,
-    selection: &'r mut DateSelection,
-    on_change: &'r Option<Box<dyn Fn(DateSelection) -> Message + 'w>>,
-    on_change_with_time: &'r Option<Box<dyn Fn(DateSelection, TimeSelection) -> Message + 'w>>,
-    on_close: &'r Option<Box<dyn Fn() -> Message + 'w>>,
-    on_today: &'r Option<Box<dyn Fn(NaiveDate) -> Message + 'w>>,
-    show_time: bool,
-    class: &'r Theme::Class<'w>,
-    #[allow(dead_code)]
-    viewport_size: Size,
-    _renderer: PhantomData<Renderer>,
+/// An inner overlay whose messages are translated.
+///
+/// `'o` is the overlay's own borrow and `'s` the state's: a nested overlay
+/// borrows for less time than its parent, but `RefCell` will not let the
+/// state's lifetime shrink with it, so the two are kept apart.
+struct Translated<'o, 's, 'a, Message> {
+    inner: overlay::Element<'o, Internal, Theme, Renderer>,
+    callbacks: &'o Callbacks<'a, Message>,
+    state: Rc<std::cell::RefCell<&'s mut State>>,
 }
 
-impl<'r, 'w, Message, Theme, Renderer> DatePickerOverlay<'r, 'w, Message, Theme, Renderer>
-where
-    Message: Clone + 'r,
-    Theme: Catalog + 'r,
-    Renderer: iced::advanced::text::Renderer + 'r,
-{
-    fn into_overlay(self) -> overlay::Element<'r, Message, Theme, Renderer> {
-        overlay::Element::new(Box::new(self))
+impl<Message> overlay::Overlay<Message, Theme, Renderer> for Translated<'_, '_, '_, Message> {
+    fn draw(&self, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, cursor: mouse::Cursor) {
+        self.inner.as_overlay().draw(renderer, theme, style, cursor);
     }
 
-    fn publish_change(&self, shell: &mut Shell<'_, Message>) {
-        if let Some(cb) = self.on_change_with_time {
-            shell.publish(cb(self.selection.clone(), self.state.time));
-        } else if let Some(cb) = self.on_change {
-            shell.publish(cb(self.selection.clone()));
-        }
-    }
-
-    fn navigate(&mut self, delta: i32) {
-        match self.state.view_mode {
-            PickerView::Days => {
-                let (year, month) = add_months(self.state.view_year, self.state.view_month, delta);
-                self.state.view_year = year;
-                self.state.view_month = month;
-            }
-            PickerView::Months => {
-                self.state.view_year += delta;
-            }
-            PickerView::Years => {
-                self.state.view_year += delta * 12;
-            }
-        }
-    }
-
-    fn select_today(&mut self, shell: &mut Shell<'_, Message>) {
-        let today = Local::now().date_naive();
-
-        self.state.view_month = today.month();
-        self.state.view_year = today.year();
-        self.state.view_mode = PickerView::Days;
-        self.state.hovered_date = Some(today);
-        self.state.range_anchor = None;
-
-        match self.selection {
-            DateSelection::Single(selection) => {
-                *selection = Some(today);
-            }
-            DateSelection::Range { start, end } => {
-                *start = Some(today);
-                *end = Some(today);
-            }
-        }
-
-        self.publish_change(shell);
-
-        if let Some(cb) = self.on_today {
-            shell.publish(cb(today));
-        }
-
-        shell.request_redraw();
-    }
-
-    fn handle_day_click(&mut self, date: NaiveDate, shell: &mut Shell<'_, Message>) {
-        match self.selection {
-            DateSelection::Single(sel) => {
-                *sel = Some(date);
-                self.publish_change(shell);
-            }
-            DateSelection::Range { start, end } => {
-                if self.state.range_anchor.is_none() {
-                    // First click: set anchor
-                    self.state.range_anchor = Some(date);
-                    *start = Some(date);
-                    *end = None;
-                } else {
-                    // Second click: commit range
-                    let anchor = self.state.range_anchor.take().unwrap();
-                    let (s, e) = if date <= anchor {
-                        (date, anchor)
-                    } else {
-                        (anchor, date)
-                    };
-                    *start = Some(s);
-                    *end = Some(e);
-                    self.publish_change(shell);
-                }
-            }
-        }
-        shell.request_redraw();
-    }
-
-    /// Returns the effective (start, end) for rendering.
-    ///
-    /// When the user has clicked the first range point but not yet committed,
-    /// the preview uses the anchor + hovered date.
-    fn range_preview(&self) -> (Option<NaiveDate>, Option<NaiveDate>) {
-        match &self.selection {
-            DateSelection::Range { start, end } => {
-                if end.is_none() {
-                    // Show uncommitted preview
-                    if let (Some(anchor), Some(hover)) =
-                        (self.state.range_anchor, self.state.hovered_date)
-                    {
-                        let (s, e) = if hover <= anchor {
-                            (hover, anchor)
-                        } else {
-                            (anchor, hover)
-                        };
-                        return (Some(s), Some(e));
-                    }
-                }
-                (*start, *end)
-            }
-            DateSelection::Single(_) => (None, None),
-        }
-    }
-
-    fn handle_month_click(&mut self, month: u32) {
-        self.state.view_month = month;
-        self.state.view_mode = PickerView::Days;
-        self.state.hovered_date = None;
-    }
-
-    fn handle_year_click(&mut self, year: i32) {
-        self.state.view_year = year;
-        self.state.view_mode = PickerView::Months;
-        self.state.hovered_date = None;
-    }
-
-    fn focus_time_field(&mut self, field: Option<TimeField>) {
-        self.state.time_focus = field;
-        self.state.time_input.clear();
-    }
-
-    fn clear_time_interaction(&mut self, preserve_focus: bool) {
-        if !preserve_focus {
-            self.focus_time_field(None);
-        } else {
-            self.state.time_input.clear();
-        }
-        self.state.time_press = None;
-        self.state.time_drag = None;
-    }
-
-    fn step_time_field(&mut self, field: TimeField, steps: i32, shell: &mut Shell<'_, Message>) {
-        if steps == 0 {
-            return;
-        }
-
-        self.focus_time_field(Some(field));
-
-        match field {
-            TimeField::Hour => {
-                self.state.time.hour = (self.state.time.hour as i32 + steps).rem_euclid(24) as u32;
-            }
-            TimeField::Minute => {
-                self.state.time.minute =
-                    (self.state.time.minute as i32 + steps).rem_euclid(60) as u32;
-            }
-        }
-
-        self.publish_change(shell);
-        shell.request_redraw();
-    }
-
-    fn apply_time_field_value(&mut self, field: TimeField, value: u32) -> bool {
-        match field {
-            TimeField::Hour => {
-                if !(1..=12).contains(&value) {
-                    return false;
-                }
-
-                let is_pm = self.state.time.hour >= 12;
-                let new_hour = if value == 12 {
-                    if is_pm { 12 } else { 0 }
-                } else if is_pm {
-                    value + 12
-                } else {
-                    value
-                };
-
-                if self.state.time.hour != new_hour {
-                    self.state.time.hour = new_hour;
-                    return true;
-                }
-            }
-            TimeField::Minute => {
-                if value > 59 {
-                    return false;
-                }
-
-                if self.state.time.minute != value {
-                    self.state.time.minute = value;
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
-    fn parse_time_input(field: TimeField, digits: &str) -> Option<u32> {
-        if digits.is_empty() {
-            return None;
-        }
-
-        let value = digits.parse::<u32>().ok()?;
-
-        match field {
-            TimeField::Hour => {
-                if digits.len() == 1 && value == 0 {
-                    None
-                } else if (1..=12).contains(&value) {
-                    Some(value)
-                } else {
-                    None
-                }
-            }
-            TimeField::Minute => (value <= 59).then_some(value),
-        }
-    }
-
-    fn push_time_digit(&mut self, field: TimeField, digit: char, shell: &mut Shell<'_, Message>) {
-        if self.state.time_focus != Some(field) {
-            self.focus_time_field(Some(field));
-        }
-
-        let mut digits = if self.state.time_input.len() >= 2 {
-            String::new()
-        } else {
-            self.state.time_input.clone()
-        };
-        digits.push(digit);
-
-        if Self::parse_time_input(field, &digits).is_none() && digits.len() == 2 {
-            digits = digit.to_string();
-        }
-
-        let changed = Self::parse_time_input(field, &digits)
-            .is_some_and(|value| self.apply_time_field_value(field, value));
-
-        self.state.time_input = digits;
-
-        if changed {
-            self.publish_change(shell);
-        }
-
-        shell.request_redraw();
-    }
-
-    fn backspace_time_input(&mut self, field: TimeField, shell: &mut Shell<'_, Message>) {
-        if self.state.time_focus != Some(field) {
-            return;
-        }
-
-        if self.state.time_input.pop().is_none() {
-            return;
-        }
-
-        let changed = Self::parse_time_input(field, &self.state.time_input)
-            .is_some_and(|value| self.apply_time_field_value(field, value));
-
-        if changed {
-            self.publish_change(shell);
-        }
-
-        shell.request_redraw();
-    }
-
-    fn time_field_text(&self, field: TimeField) -> String {
-        if self.state.time_focus == Some(field) && !self.state.time_input.is_empty() {
-            return format!("{:0>2}", self.state.time_input);
-        }
-
-        match field {
-            TimeField::Hour => format!("{:02}", to_12h(self.state.time.hour).0),
-            TimeField::Minute => format!("{:02}", self.state.time.minute),
-        }
-    }
-}
-
-// ── Overlay trait ─────────────────────────────────────────────────────────────
-
-impl<'r, Message, Theme, Renderer> Overlay<Message, Theme, Renderer>
-    for DatePickerOverlay<'r, '_, Message, Theme, Renderer>
-where
-    Message: Clone,
-    Theme: Catalog + 'r,
-    Renderer: iced::advanced::text::Renderer + 'r,
-{
-    fn draw(
-        &self,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        _style: &renderer::Style,
-        cursor: mouse::Cursor,
-    ) {
-        // Overlays are drawn into the base layer, and a layer renders its text
-        // after its quads: without a layer of its own, this surface would sit
-        // beneath every piece of text in the window.
-        renderer.with_layer(iced::Rectangle::INFINITE, |renderer| {
-            let layout = self.layout;
-            let style = theme.style(self.class, Status::Active);
-            let bounds = layout.bounds();
-            let header = header_rect(bounds);
-
-            // Panel background + shadow
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds,
-                    border: style.border,
-                    shadow: style.shadow,
-                    snap: true,
-                },
-                style.background,
-            );
-
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: header,
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: iced::border::Radius {
-                            top_left: 10.0,
-                            top_right: 10.0,
-                            bottom_right: 0.0,
-                            bottom_left: 0.0,
-                        },
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                style.header_background,
-            );
-
-            let dow = dow_header_rect(bounds);
-            let grid = grid_rect(bounds);
-            let footer = footer_rect(bounds, self.show_time);
-
-            self.draw_header(renderer, &style, header, cursor);
-            self.draw_dow_header(renderer, &style, dow);
-            self.draw_grid(renderer, &style, grid, cursor);
-
-            if self.show_time {
-                let tr = time_rect(bounds);
-                self.draw_time_row(renderer, &style, tr, cursor);
-            }
-
-            self.draw_footer(renderer, &style, footer, cursor);
-        });
+    fn operate(&mut self, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.inner.as_overlay_mut().operate(renderer, operation);
     }
 
     fn update(
         &mut self,
         event: &Event,
         cursor: mouse::Cursor,
-        _renderer: &Renderer,
+        renderer: &Renderer,
         shell: &mut Shell<'_, Message>,
     ) {
-        let bounds = self.layout.bounds();
+        let inner = &mut self.inner;
+        let mut state = self.state.borrow_mut();
 
-        match event {
-            // ── Left click ───────────────────────────────────────────────
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => {
-                let cursor_pos = cursor.position().unwrap_or(Point::ORIGIN);
-                let header = header_rect(bounds);
-                let grid = grid_rect(bounds);
-                let footer = footer_rect(bounds, self.show_time);
-
-                // Header area: arrows or start-drag
-                if cursor.is_over(header) {
-                    self.clear_time_interaction(false);
-                    let prev = prev_arrow_rect(header);
-                    let next = next_arrow_rect(header);
-                    let title = header_title_hit_rect(
-                        header,
-                        self.state.view_mode,
-                        self.state.view_year,
-                        self.state.view_month,
-                    );
-                    if cursor.is_over(prev) {
-                        self.navigate(-1);
-                        shell.request_redraw();
-                        return;
-                    }
-                    if cursor.is_over(next) {
-                        self.navigate(1);
-                        shell.request_redraw();
-                        return;
-                    }
-                    if cursor.is_over(title) {
-                        self.state.view_mode = self.state.view_mode.next();
-                        self.state.hovered_date = None;
-                        shell.request_redraw();
-                        return;
-                    }
-                    // Begin overlay drag
-                    self.state.is_dragging = true;
-                    self.state.drag_offset =
-                        Vector::new(cursor_pos.x - bounds.x, cursor_pos.y - bounds.y);
-                    return;
-                }
-
-                // Grid cell click
-                if cursor.is_over(grid) {
-                    self.clear_time_interaction(false);
-                    match self.state.view_mode {
-                        PickerView::Days => {
-                            if let Some(date) = hit_test_grid(
-                                grid,
-                                cursor_pos,
-                                self.state.view_year,
-                                self.state.view_month,
-                            ) {
-                                self.handle_day_click(date, shell);
-                                return;
-                            }
-                        }
-                        PickerView::Months => {
-                            if let Some(month) = hit_test_month_grid(grid, cursor_pos) {
-                                self.handle_month_click(month);
-                                shell.request_redraw();
-                                return;
-                            }
-                        }
-                        PickerView::Years => {
-                            if let Some(year) =
-                                hit_test_year_grid(grid, cursor_pos, self.state.view_year)
-                            {
-                                self.handle_year_click(year);
-                                shell.request_redraw();
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                // Time row
-                if self.show_time {
-                    let tr = time_rect(bounds);
-                    if cursor.is_over(tr) {
-                        self.handle_time_click(tr, cursor_pos, shell);
-                        return;
-                    }
-                }
-
-                // Footer buttons
-                self.clear_time_interaction(false);
-                let [today_btn, clear_btn, close_btn] = footer_button_rects(footer);
-                if cursor.is_over(today_btn) {
-                    self.select_today(shell);
-                    return;
-                }
-                if cursor.is_over(clear_btn) {
-                    self.selection.clear();
-                    self.state.range_anchor = None;
-                    self.publish_change(shell);
-                    shell.request_redraw();
-                    return;
-                }
-                if cursor.is_over(close_btn) {
-                    if let Some(cb) = self.on_close {
-                        shell.publish(cb());
-                    }
-                    return;
-                }
-            }
-
-            // ── Cursor moved ─────────────────────────────────────────────
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                let pos = *position;
-
-                // Overlay drag
-                if self.state.is_dragging {
-                    let new_pos = Point::new(
-                        pos.x - self.state.drag_offset.x,
-                        pos.y - self.state.drag_offset.y,
-                    );
-                    let ov = overlay_size(self.show_time);
-                    self.state.overlay_position = Point::new(
-                        new_pos
-                            .x
-                            .max(0.0)
-                            .min(self.state.viewport_size.width - ov.width),
-                        new_pos
-                            .y
-                            .max(0.0)
-                            .min(self.state.viewport_size.height - ov.height),
-                    );
-                    shell.invalidate_layout();
-                    shell.request_redraw();
-                    return;
-                }
-
-                if let Some(field) = self.state.time_press {
-                    let delta = self.state.time_drag_start_y - pos.y;
-
-                    if delta.abs() >= TIME_DRAG_STEP_PX {
-                        self.state.time_drag = Some(field);
-                        self.state.time_press = None;
-                    }
-                }
-
-                // Time spinner drag
-                if let Some(target) = self.state.time_drag {
-                    let delta = self.state.time_drag_start_y - pos.y;
-                    let steps = (delta / TIME_DRAG_STEP_PX) as i32;
-                    match target {
-                        TimeField::Hour => {
-                            self.state.time.hour = (self.state.time_drag_start_value as i32 + steps)
-                                .rem_euclid(24)
-                                as u32;
-                        }
-                        TimeField::Minute => {
-                            self.state.time.minute =
-                                (self.state.time_drag_start_value as i32 + steps).rem_euclid(60)
-                                    as u32;
-                        }
-                    }
-                    shell.request_redraw();
-                    return;
-                }
-
-                // Hover highlight
-                let grid = grid_rect(bounds);
-                let new_hover = if self.state.view_mode == PickerView::Days && bounds.contains(pos)
-                {
-                    hit_test_grid(grid, pos, self.state.view_year, self.state.view_month)
-                } else {
-                    None
-                };
-                if new_hover != self.state.hovered_date {
-                    self.state.hovered_date = new_hover;
-                    shell.request_redraw();
-                }
-            }
-
-            // ── Button released ──────────────────────────────────────────
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerLifted { .. }) => {
-                self.state.is_dragging = false;
-                self.state.time_press = None;
-                if self.state.time_drag.is_some() {
-                    self.state.time_drag = None;
-                    self.publish_change(shell);
-                    shell.request_redraw();
-                }
-            }
-
-            // ── Scroll on time spinners ──────────────────────────────────
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                if !self.show_time {
-                    return;
-                }
-
-                let Some(field) = self.state.time_focus else {
-                    return;
-                };
-
-                match key.as_ref() {
-                    keyboard::Key::Named(keyboard::key::Named::Backspace) => {
-                        self.backspace_time_input(field, shell);
-                        shell.capture_event();
-                    }
-                    keyboard::Key::Named(keyboard::key::Named::Escape) => {
-                        self.clear_time_interaction(false);
-                        shell.request_redraw();
-                        shell.capture_event();
-                    }
-                    keyboard::Key::Named(keyboard::key::Named::Tab) => {
-                        let next = if modifiers.shift() {
-                            field.previous()
-                        } else {
-                            field.next()
-                        };
-                        self.focus_time_field(Some(next));
-                        self.state.time_press = None;
-                        self.state.time_drag = None;
-                        shell.request_redraw();
-                        shell.capture_event();
-                    }
-                    keyboard::Key::Character(chars)
-                        if chars.chars().count() == 1
-                            && chars.chars().all(|digit| digit.is_ascii_digit()) =>
-                    {
-                        self.push_time_digit(field, chars.chars().next().unwrap(), shell);
-                        shell.capture_event();
-                    }
-                    _ => {}
-                }
-            }
-
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                if !self.show_time {
-                    return;
-                }
-                let tr = time_rect(bounds);
-                if !cursor.is_over(tr) {
-                    return;
-                }
-                let lines = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => y / 20.0,
-                };
-                let steps = lines.round() as i32;
-                let hr = hour_rect(tr);
-                let mr = minute_rect(tr);
-                if cursor.is_over(hr) {
-                    self.step_time_field(TimeField::Hour, steps, shell);
-                } else if cursor.is_over(mr) {
-                    self.step_time_field(TimeField::Minute, steps, shell);
-                }
-            }
-
-            _ => {}
-        }
+        forward(shell, self.callbacks, &mut **state, |local| {
+            inner.as_overlay_mut().update(event, cursor, renderer, local);
+        });
     }
 
-    fn mouse_interaction(&self, cursor: mouse::Cursor, _renderer: &Renderer) -> mouse::Interaction {
-        let bounds = self.layout.bounds();
-
-        if !cursor.is_over(bounds) {
-            return mouse::Interaction::default();
-        }
-
-        if self.state.is_dragging {
-            return mouse::Interaction::Grabbing;
-        }
-
-        let header = header_rect(bounds);
-        if cursor.is_over(prev_arrow_rect(header))
-            || cursor.is_over(next_arrow_rect(header))
-            || cursor.is_over(header_title_hit_rect(
-                header,
-                self.state.view_mode,
-                self.state.view_year,
-                self.state.view_month,
-            ))
-        {
-            return mouse::Interaction::Pointer;
-        }
-        if cursor.is_over(header) {
-            return mouse::Interaction::Grab;
-        }
-
-        let grid = grid_rect(bounds);
-        let cursor_pos = cursor.position().unwrap_or(Point::ORIGIN);
-        let grid_hit = match self.state.view_mode {
-            PickerView::Days => hit_test_grid(
-                grid,
-                cursor_pos,
-                self.state.view_year,
-                self.state.view_month,
-            )
-            .is_some(),
-            PickerView::Months => hit_test_month_grid(grid, cursor_pos).is_some(),
-            PickerView::Years => {
-                hit_test_year_grid(grid, cursor_pos, self.state.view_year).is_some()
-            }
-        };
-
-        if grid_hit {
-            return mouse::Interaction::Pointer;
-        }
-
-        let footer = footer_rect(bounds, self.show_time);
-        for btn in footer_button_rects(footer) {
-            if cursor.is_over(btn) {
-                return mouse::Interaction::Pointer;
-            }
-        }
-
-        if self.show_time {
-            let tr = time_rect(bounds);
-
-            if self.state.time_drag.is_some() {
-                return mouse::Interaction::ResizingVertically;
-            }
-
-            if cursor.is_over(hour_rect(tr)) || cursor.is_over(minute_rect(tr)) {
-                return mouse::Interaction::Pointer;
-            }
-
-            if cursor.is_over(ampm_rect(tr)) {
-                return mouse::Interaction::Pointer;
-            }
-        }
-
-        mouse::Interaction::default()
-    }
-}
-
-// ── Draw helpers ──────────────────────────────────────────────────────────────
-
-impl<'r, Message, Theme, Renderer> DatePickerOverlay<'r, '_, Message, Theme, Renderer>
-where
-    Message: Clone,
-    Theme: Catalog + 'r,
-    Renderer: iced::advanced::text::Renderer + 'r,
-{
-    fn draw_header(
-        &self,
-        renderer: &mut Renderer,
-        style: &Style,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) {
-        let prev = prev_arrow_rect(bounds);
-        let next = next_arrow_rect(bounds);
-
-        // Arrow hover backgrounds
-        for arrow in [prev, next] {
-            if cursor.is_over(arrow) {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: arrow,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: 4.0.into(),
-                        },
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    style.arrow_hover_background,
-                );
-            }
-        }
-
-        // Prev arrow ‹
-        fill_text_centered(renderer, "‹", 18.0, style.arrow_color, prev, bounds);
-
-        // Month/year label
-        let label_rect = header_title_band_rect(bounds);
-        fill_text_bold_centered(
-            renderer,
-            &header_title(
-                self.state.view_mode,
-                self.state.view_year,
-                self.state.view_month,
-            ),
-            14.0,
-            style.header_text_color,
-            label_rect,
-            bounds,
-        );
-
-        // Next arrow ›
-        fill_text_centered(renderer, "›", 18.0, style.arrow_color, next, bounds);
+    fn mouse_interaction(&self, cursor: mouse::Cursor, renderer: &Renderer) -> mouse::Interaction {
+        self.inner.as_overlay().mouse_interaction(cursor, renderer)
     }
 
-    fn draw_dow_header(&self, renderer: &mut Renderer, style: &Style, bounds: Rectangle) {
-        match self.state.view_mode {
-            PickerView::Days => {
-                const DAYS: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
-                let col_w = bounds.width / 7.0;
-                for (i, &label) in DAYS.iter().enumerate() {
-                    let cell = Rectangle {
-                        x: bounds.x + i as f32 * col_w,
-                        y: bounds.y,
-                        width: col_w,
-                        height: bounds.height,
-                    };
-                    fill_text_centered(renderer, label, 11.0, style.dim_text_color, cell, bounds);
-                }
-            }
-            PickerView::Months => {
-                fill_text_centered(
-                    renderer,
-                    "Select month",
-                    11.0,
-                    style.dim_text_color,
-                    bounds,
-                    bounds,
-                );
-            }
-            PickerView::Years => {
-                fill_text_centered(
-                    renderer,
-                    "Select year",
-                    11.0,
-                    style.dim_text_color,
-                    bounds,
-                    bounds,
-                );
-            }
-        }
+    fn overlay<'c>(&'c mut self, renderer: &Renderer) -> Vec<overlay::Element<'c, Message, Theme, Renderer>> {
+        let overlays = self.inner.as_overlay_mut().overlay(renderer);
+
+        // A nested overlay shares this one's state; it never outlives it.
+        let state = self.state.clone();
+
+        overlays
+            .into_iter()
+            .map(|inner| {
+                overlay::Element::new(Box::new(Translated {
+                    inner,
+                    callbacks: self.callbacks,
+                    state: state.clone(),
+                }) as Box<dyn overlay::Overlay<Message, Theme, Renderer> + 'c>)
+            })
+            .collect()
     }
 
-    fn draw_grid(
-        &self,
-        renderer: &mut Renderer,
-        style: &Style,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) {
-        match self.state.view_mode {
-            PickerView::Days => self.draw_day_grid(renderer, style, bounds),
-            PickerView::Months => self.draw_month_grid(renderer, style, bounds, cursor),
-            PickerView::Years => self.draw_year_grid(renderer, style, bounds, cursor),
-        }
-    }
-
-    fn draw_day_grid(&self, renderer: &mut Renderer, style: &Style, bounds: Rectangle) {
-        let today = Local::now().date_naive();
-        let grid = month_grid(self.state.view_year, self.state.view_month);
-        let cell_w = bounds.width / 7.0;
-        let cell_h = bounds.height / 6.0;
-
-        let (preview_start, preview_end) = self.range_preview();
-        let single_selected = match &self.selection {
-            DateSelection::Single(Some(d)) => Some(*d),
-            _ => None,
-        };
-
-        for (row, week) in grid.iter().enumerate() {
-            for (col, gd) in week.iter().enumerate() {
-                let cell = Rectangle {
-                    x: bounds.x + col as f32 * cell_w,
-                    y: bounds.y + row as f32 * cell_h,
-                    width: cell_w,
-                    height: cell_h,
-                };
-                let date = gd.date;
-                let is_current = gd.is_current_month;
-                let is_today = date == today;
-                let is_hovered = self.state.hovered_date == Some(date);
-
-                // Classification
-                let is_single_sel = single_selected == Some(date);
-                let is_range_start = preview_start == Some(date) && preview_end.is_some();
-                let is_range_end = preview_end == Some(date) && preview_start.is_some();
-                let is_anchor_only = preview_start == Some(date) && preview_end.is_none();
-                let is_interior = match (preview_start, preview_end) {
-                    (Some(s), Some(e)) => date > s && date < e,
-                    _ => false,
-                };
-                let is_endpoint = is_range_start || is_range_end || is_anchor_only;
-                let is_highlighted = is_single_sel || is_endpoint;
-
-                // Background colour
-                let bg: Option<Color> = if is_highlighted {
-                    Some(style.selected_background)
-                } else if is_interior {
-                    Some(style.range_background)
-                } else {
-                    None
-                };
-
-                // Background quad sizing: interior cells span full width, others are inset
-                let bg_rect = if is_interior {
-                    Rectangle {
-                        x: cell.x,
-                        y: cell.y + 2.0,
-                        width: cell.width,
-                        height: cell.height - 4.0,
-                    }
-                } else {
-                    Rectangle {
-                        x: cell.x + 2.0,
-                        y: cell.y + 2.0,
-                        width: cell.width - 4.0,
-                        height: cell.height - 4.0,
-                    }
-                };
-
-                // Corner radius
-                let radius: iced::border::Radius = if is_range_start && !is_range_end {
-                    iced::border::Radius {
-                        top_left: 4.0,
-                        bottom_left: 4.0,
-                        top_right: 0.0,
-                        bottom_right: 0.0,
-                    }
-                } else if is_range_end && !is_range_start {
-                    iced::border::Radius {
-                        top_left: 0.0,
-                        bottom_left: 0.0,
-                        top_right: 4.0,
-                        bottom_right: 4.0,
-                    }
-                } else {
-                    4.0.into()
-                };
-
-                if let Some(color) = bg {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: bg_rect,
-                            border: Border {
-                                color: Color::TRANSPARENT,
-                                width: 0.0,
-                                radius,
-                            },
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        color,
-                    );
-                }
-
-                // Hover outline (non-selected cells only)
-                if is_hovered && !is_highlighted && !is_interior {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: bg_rect,
-                            border: style.hover_border,
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        Color::TRANSPARENT,
-                    );
-                }
-
-                // Day number
-                let text_color = if is_highlighted {
-                    style.selected_text_color
-                } else if is_today {
-                    style.today_text_color
-                } else if !is_current {
-                    style.dim_text_color
-                } else {
-                    style.text_color
-                };
-
-                fill_text_centered(
-                    renderer,
-                    &date.day().to_string(),
-                    13.0,
-                    text_color,
-                    cell,
-                    bounds,
-                );
-            }
-        }
-    }
-
-    fn draw_month_grid(
-        &self,
-        renderer: &mut Renderer,
-        style: &Style,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) {
-        let today = Local::now().date_naive();
-
-        for month in 1..=12 {
-            let cell = grid_option_rect(bounds, (month - 1) as usize, 3, 4);
-            let is_selected = self.state.view_month == month;
-            let is_today = self.state.view_year == today.year() && today.month() == month;
-            let is_hovered = cursor.is_over(cell);
-
-            let bg = if is_selected {
-                Some(style.selected_background)
-            } else {
-                None
-            };
-
-            let bg_rect = Rectangle {
-                x: cell.x + 4.0,
-                y: cell.y + 4.0,
-                width: cell.width - 8.0,
-                height: cell.height - 8.0,
-            };
-
-            if let Some(color) = bg {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: bg_rect,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: 6.0.into(),
-                        },
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    color,
-                );
-            }
-
-            if is_hovered && !is_selected {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: bg_rect,
-                        border: style.hover_border,
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    Color::TRANSPARENT,
-                );
-            }
-
-            let text_color = if is_selected {
-                style.selected_text_color
-            } else if is_today {
-                style.today_text_color
-            } else {
-                style.text_color
-            };
-
-            fill_text_centered(
-                renderer,
-                month_abbrev(month),
-                13.0,
-                text_color,
-                cell,
-                bounds,
-            );
-        }
-    }
-
-    fn draw_year_grid(
-        &self,
-        renderer: &mut Renderer,
-        style: &Style,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) {
-        let today = Local::now().date_naive();
-        let start_year = year_page_start(self.state.view_year);
-
-        for index in 0..12 {
-            let year = start_year + index as i32;
-            let cell = grid_option_rect(bounds, index, 3, 4);
-            let is_selected = self.state.view_year == year;
-            let is_today = today.year() == year;
-            let is_hovered = cursor.is_over(cell);
-
-            let bg = if is_selected {
-                Some(style.selected_background)
-            } else {
-                None
-            };
-
-            let bg_rect = Rectangle {
-                x: cell.x + 4.0,
-                y: cell.y + 4.0,
-                width: cell.width - 8.0,
-                height: cell.height - 8.0,
-            };
-
-            if let Some(color) = bg {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: bg_rect,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: 6.0.into(),
-                        },
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    color,
-                );
-            }
-
-            if is_hovered && !is_selected {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: bg_rect,
-                        border: style.hover_border,
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    Color::TRANSPARENT,
-                );
-            }
-
-            let text_color = if is_selected {
-                style.selected_text_color
-            } else if is_today {
-                style.today_text_color
-            } else {
-                style.text_color
-            };
-
-            fill_text_centered(renderer, &year.to_string(), 13.0, text_color, cell, bounds);
-        }
-    }
-
-    fn draw_time_row(
-        &self,
-        renderer: &mut Renderer,
-        style: &Style,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) {
-        let hr = hour_rect(bounds);
-        let colon = colon_rect(bounds);
-        let mr = minute_rect(bounds);
-        let ampm = ampm_rect(bounds);
-        let is_pm = self.state.time.hour >= 12;
-        let hour_border = if self.state.time_focus == Some(TimeField::Hour) {
-            style.hover_border
-        } else {
-            style.time_border
-        };
-        let minute_border = if self.state.time_focus == Some(TimeField::Minute) {
-            style.hover_border
-        } else {
-            style.time_border
-        };
-
-        // Hour box
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: hr,
-                border: hour_border,
-                shadow: Shadow::default(),
-                snap: true,
-            },
-            style.time_background,
-        );
-        fill_text_centered(
-            renderer,
-            &self.time_field_text(TimeField::Hour),
-            14.0,
-            style.text_color,
-            hr,
-            bounds,
-        );
-
-        // Colon
-        fill_text_centered(renderer, ":", 14.0, style.text_color, colon, bounds);
-
-        // Minute box
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: mr,
-                border: minute_border,
-                shadow: Shadow::default(),
-                snap: true,
-            },
-            style.time_background,
-        );
-        fill_text_centered(
-            renderer,
-            &self.time_field_text(TimeField::Minute),
-            14.0,
-            style.text_color,
-            mr,
-            bounds,
-        );
-
-        // AM / PM toggle
-        let am_rect = Rectangle {
-            x: ampm.x,
-            y: ampm.y,
-            width: ampm.width / 2.0,
-            height: ampm.height,
-        };
-        let pm_rect = Rectangle {
-            x: ampm.x + ampm.width / 2.0,
-            y: ampm.y,
-            width: ampm.width / 2.0,
-            height: ampm.height,
-        };
-
-        let am_bg = if !is_pm {
-            style.time_active_background
-        } else {
-            style.time_background
-        };
-        let pm_bg = if is_pm {
-            style.time_active_background
-        } else {
-            style.time_background
-        };
-        let am_text = if !is_pm {
-            style.time_active_text_color
-        } else {
-            style.text_color
-        };
-        let pm_text = if is_pm {
-            style.time_active_text_color
-        } else {
-            style.text_color
-        };
-
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: am_rect,
-                border: Border {
-                    color: style.time_border.color,
-                    width: 1.0,
-                    radius: iced::border::Radius {
-                        top_left: 4.0,
-                        bottom_left: 4.0,
-                        top_right: 0.0,
-                        bottom_right: 0.0,
-                    },
-                },
-                shadow: Shadow::default(),
-                snap: true,
-            },
-            am_bg,
-        );
-        fill_text_centered(renderer, "AM", 12.0, am_text, am_rect, bounds);
-
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: pm_rect,
-                border: Border {
-                    color: style.time_border.color,
-                    width: 1.0,
-                    radius: iced::border::Radius {
-                        top_left: 0.0,
-                        bottom_left: 0.0,
-                        top_right: 4.0,
-                        bottom_right: 4.0,
-                    },
-                },
-                shadow: Shadow::default(),
-                snap: true,
-            },
-            pm_bg,
-        );
-        fill_text_centered(renderer, "PM", 12.0, pm_text, pm_rect, bounds);
-    }
-
-    fn draw_footer(
-        &self,
-        renderer: &mut Renderer,
-        style: &Style,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) {
-        // Top separator line
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: Rectangle {
-                    x: bounds.x + INNER_PAD,
-                    y: bounds.y,
-                    width: bounds.width - 2.0 * INNER_PAD,
-                    height: 1.0,
-                },
-                border: Border::default(),
-                shadow: Shadow::default(),
-                snap: true,
-            },
-            style.dim_text_color,
-        );
-
-        let [today_btn, clear_btn, close_btn] = footer_button_rects(bounds);
-        let labels = [
-            ("Today", today_btn),
-            ("Clear", clear_btn),
-            ("Close", close_btn),
-        ];
-
-        for (label, btn) in labels {
-            if cursor.is_over(btn) {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: btn.x + 4.0,
-                            y: btn.y + 4.0,
-                            width: btn.width - 8.0,
-                            height: btn.height - 8.0,
-                        },
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: 4.0.into(),
-                        },
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    style.footer_button_hover_background,
-                );
-            }
-            fill_text_centered(
-                renderer,
-                label,
-                13.0,
-                style.footer_button_text_color,
-                btn,
-                bounds,
-            );
-        }
-    }
-
-    fn handle_time_click(&mut self, tr: Rectangle, pos: Point, shell: &mut Shell<'_, Message>) {
-        let hr = hour_rect(tr);
-        let mr = minute_rect(tr);
-        let ampm = ampm_rect(tr);
-        let am_rect = Rectangle {
-            x: ampm.x,
-            y: ampm.y,
-            width: ampm.width / 2.0,
-            height: ampm.height,
-        };
-        let pm_rect = Rectangle {
-            x: ampm.x + ampm.width / 2.0,
-            y: ampm.y,
-            width: ampm.width / 2.0,
-            height: ampm.height,
-        };
-
-        if hr.contains(pos) {
-            self.focus_time_field(Some(TimeField::Hour));
-            self.state.time_press = Some(TimeField::Hour);
-            self.state.time_drag_start_y = pos.y;
-            self.state.time_drag_start_value = self.state.time.hour;
-            shell.request_redraw();
-        } else if mr.contains(pos) {
-            self.focus_time_field(Some(TimeField::Minute));
-            self.state.time_press = Some(TimeField::Minute);
-            self.state.time_drag_start_y = pos.y;
-            self.state.time_drag_start_value = self.state.time.minute;
-            shell.request_redraw();
-        } else if am_rect.contains(pos) {
-            self.clear_time_interaction(true);
-            if self.state.time.hour >= 12 {
-                self.state.time.hour -= 12;
-            }
-            self.publish_change(shell);
-            shell.request_redraw();
-        } else if pm_rect.contains(pos) {
-            self.clear_time_interaction(true);
-            if self.state.time.hour < 12 {
-                self.state.time.hour += 12;
-            }
-            self.publish_change(shell);
-            shell.request_redraw();
-        } else {
-            self.clear_time_interaction(false);
-            shell.request_redraw();
-        }
-    }
-}
-
-// ── Rendering utilities ───────────────────────────────────────────────────────
-
-fn fill_text_centered<R>(
-    renderer: &mut R,
-    content: &str,
-    size: f32,
-    color: Color,
-    cell: Rectangle,
-    clip: Rectangle,
-) where
-    R: iced::advanced::text::Renderer,
-{
-    renderer.fill_text(
-        iced::advanced::Text {
-            content: content.to_string(),
-            bounds: Size::new(cell.width, cell.height),
-            size: iced::Pixels(size),
-            font: iced::Font::default(),
-            align_x: text::Alignment::Center,
-            align_y: Vertical::Center,
-            line_height: iced::advanced::text::LineHeight::default(),
-            shaping: iced::advanced::text::Shaping::Basic,
-            wrapping: iced::widget::text::Wrapping::None,
-            ellipsis: iced::advanced::text::Ellipsis::None,
-            hint_factor: None,
-        },
-        Point::new(cell.center_x(), cell.center_y()),
-        color,
-        clip,
-    );
-}
-
-fn fill_text_bold_centered<R>(
-    renderer: &mut R,
-    content: &str,
-    size: f32,
-    color: Color,
-    cell: Rectangle,
-    clip: Rectangle,
-) where
-    R: iced::advanced::text::Renderer,
-{
-    renderer.fill_text(
-        iced::advanced::Text {
-            content: content.to_string(),
-            bounds: Size::new(cell.width, cell.height),
-            size: iced::Pixels(size),
-            font: iced::Font {
-                weight: iced::font::Weight::Bold,
-                ..iced::Font::default()
-            },
-            align_x: text::Alignment::Center,
-            align_y: Vertical::Center,
-            line_height: iced::advanced::text::LineHeight::default(),
-            shaping: iced::advanced::text::Shaping::Basic,
-            wrapping: iced::widget::text::Wrapping::None,
-            ellipsis: iced::advanced::text::Ellipsis::None,
-            hint_factor: None,
-        },
-        Point::new(cell.center_x(), cell.center_y()),
-        color,
-        clip,
-    );
-}
-
-// ── Layout helpers ────────────────────────────────────────────────────────────
-
-fn overlay_size(show_time: bool) -> Size {
-    let h = HEADER_HEIGHT
-        + DOW_HEIGHT
-        + GRID_HEIGHT
-        + FOOTER_HEIGHT
-        + if show_time { TIME_HEIGHT } else { 0.0 };
-    Size::new(OVERLAY_WIDTH, h)
-}
-
-fn header_rect(b: Rectangle) -> Rectangle {
-    Rectangle {
-        x: b.x,
-        y: b.y,
-        width: b.width,
-        height: HEADER_HEIGHT,
-    }
-}
-
-fn dow_header_rect(b: Rectangle) -> Rectangle {
-    Rectangle {
-        x: b.x + INNER_PAD,
-        y: b.y + HEADER_HEIGHT,
-        width: b.width - 2.0 * INNER_PAD,
-        height: DOW_HEIGHT,
-    }
-}
-
-fn grid_rect(b: Rectangle) -> Rectangle {
-    Rectangle {
-        x: b.x + INNER_PAD,
-        y: b.y + HEADER_HEIGHT + DOW_HEIGHT,
-        width: b.width - 2.0 * INNER_PAD,
-        height: GRID_HEIGHT,
-    }
-}
-
-fn time_rect(b: Rectangle) -> Rectangle {
-    Rectangle {
-        x: b.x + INNER_PAD,
-        y: b.y + HEADER_HEIGHT + DOW_HEIGHT + GRID_HEIGHT,
-        width: b.width - 2.0 * INNER_PAD,
-        height: TIME_HEIGHT,
-    }
-}
-
-fn footer_rect(b: Rectangle, show_time: bool) -> Rectangle {
-    let y_off =
-        HEADER_HEIGHT + DOW_HEIGHT + GRID_HEIGHT + if show_time { TIME_HEIGHT } else { 0.0 };
-    Rectangle {
-        x: b.x,
-        y: b.y + y_off,
-        width: b.width,
-        height: FOOTER_HEIGHT,
-    }
-}
-
-fn prev_arrow_rect(header: Rectangle) -> Rectangle {
-    let sz = 32.0;
-    Rectangle {
-        x: header.x + 6.0,
-        y: header.y + (header.height - sz) / 2.0,
-        width: sz,
-        height: sz,
-    }
-}
-
-fn next_arrow_rect(header: Rectangle) -> Rectangle {
-    let sz = 32.0;
-    Rectangle {
-        x: header.x + header.width - sz - 6.0,
-        y: header.y + (header.height - sz) / 2.0,
-        width: sz,
-        height: sz,
-    }
-}
-
-fn header_title_band_rect(header: Rectangle) -> Rectangle {
-    let prev = prev_arrow_rect(header);
-    let next = next_arrow_rect(header);
-    let x = prev.x + prev.width;
-
-    Rectangle {
-        x,
-        y: header.y,
-        width: next.x - x,
-        height: header.height,
-    }
-}
-
-fn header_title_hit_rect(
-    header: Rectangle,
-    view_mode: PickerView,
-    year: i32,
-    month: u32,
-) -> Rectangle {
-    let band = header_title_band_rect(header);
-    let label = header_title(view_mode, year, month);
-    let estimated_width = (label.chars().count() as f32 * (HEADER_TITLE_FONT_SIZE * 0.58)
-        + HEADER_TITLE_HIT_PADDING_X * 2.0)
-        .min(band.width);
-    let height = HEADER_TITLE_HIT_HEIGHT.min(band.height);
-
-    Rectangle {
-        x: band.x + (band.width - estimated_width) / 2.0,
-        y: band.y + (band.height - height) / 2.0,
-        width: estimated_width,
-        height,
-    }
-}
-
-fn footer_button_rects(footer: Rectangle) -> [Rectangle; 3] {
-    let w = footer.width / 3.0;
-    [
-        Rectangle {
-            x: footer.x,
-            y: footer.y,
-            width: w,
-            height: footer.height,
-        },
-        Rectangle {
-            x: footer.x + w,
-            y: footer.y,
-            width: w,
-            height: footer.height,
-        },
-        Rectangle {
-            x: footer.x + 2.0 * w,
-            y: footer.y,
-            width: w,
-            height: footer.height,
-        },
-    ]
-}
-
-// Time-row sub-rects
-// Layout (centred): [hour:40] [colon:14] [min:40] [gap:8] [ampm:72]  total = 174
-fn time_row_start(time_row: Rectangle) -> f32 {
-    let total_w = 174.0;
-    time_row.x + (time_row.width - total_w) / 2.0
-}
-
-fn hour_rect(tr: Rectangle) -> Rectangle {
-    let bh = 30.0;
-    Rectangle {
-        x: time_row_start(tr),
-        y: tr.y + (tr.height - bh) / 2.0,
-        width: 40.0,
-        height: bh,
+    fn index(&self) -> f32 {
+        self.inner.as_overlay().index()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced::advanced::renderer;
-    use iced::advanced::shell;
-    use iced::advanced::text::{self, Text};
-    use iced::{
-        Background, Color, Font, Length, Pixels, Point, Rectangle, Size, Transformation, keyboard,
-        mouse,
-        widget::{column, container},
-    };
-    use iced_runtime::user_interface::{Cache, State as UiState, UserInterface};
 
     #[derive(Debug, Clone, PartialEq)]
-    enum TestMessage {
+    enum Msg {
+        Changed(DateSelection),
+        ChangedWithTime(DateSelection, TimeSelection),
         Closed,
-        Selection(DateSelection),
-        SelectionWithTime(DateSelection, TimeSelection),
         Today(NaiveDate),
     }
 
-    /// Drives one `UserInterface::update` pass, collecting what it published.
-    ///
-    /// `update` now takes the window and waker a `Shell` carries, and publishes
-    /// into a `shell::Bus` rather than a `&mut Vec`; the clipboard it used to
-    /// borrow is built internally. Draining the bus into a `Vec` here keeps the
-    /// accumulate-and-assert style the tests below are written in.
-    fn update<'a, Message: 'a, Theme: 'a, Renderer>(
-        ui: &mut UserInterface<'a, Message, Theme, Renderer>,
-        events: &[Event],
-        cursor: mouse::Cursor,
-        renderer: &mut Renderer,
-        messages: &mut Vec<Message>,
-    ) -> (UiState, Vec<iced::event::Status>)
-    where
-        Renderer: iced::advanced::Renderer,
-    {
-        let mut bus = shell::Bus::new();
-
-        let result = ui.update(
-            &iced::window::Headless,
-            &shell::Waker::noop(),
-            events,
-            cursor,
-            renderer,
-            &mut bus,
-        );
-
-        // Each message comes with a `Receipt`, which reports back to whoever
-        // published it once the message has been processed. Dropping it here is
-        // that report: the test is the update logic.
-        messages.extend(bus.drain().map(|(message, _receipt)| message));
-
-        result
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
     }
 
-    #[derive(Default)]
-    struct RecordingRenderer {
-        quads: usize,
-        texts: usize,
-        scale: Option<renderer::Scale>,
-    }
-
-    impl iced::advanced::Renderer for RecordingRenderer {
-        fn start_layer(&mut self, _bounds: Rectangle) {}
-
-        fn end_layer(&mut self) {}
-
-        fn start_transformation(&mut self, _transformation: Transformation) {}
-
-        fn end_transformation(&mut self) {}
-
-        fn fill_quad(&mut self, _quad: renderer::Quad, _background: impl Into<Background>) {
-            self.quads += 1;
-        }
-
-        fn reset(&mut self, _new_bounds: Rectangle) {}
-
-        fn hint(&mut self, scale: renderer::Scale) {
-            self.scale = Some(scale);
-        }
-
-        fn scale(&self) -> Option<renderer::Scale> {
-            self.scale
-        }
-
-        fn settings(&self) -> renderer::Settings {
-            renderer::Settings::default()
-        }
-
-        fn allocate_image(
-            &self,
-            handle: &iced::advanced::image::Handle,
-            callback: impl FnOnce(
-                Result<iced::advanced::image::Allocation, iced::advanced::image::Error>,
-            ) + Send
-            + 'static,
-        ) {
-            #[allow(unsafe_code)]
-            callback(Ok(unsafe {
-                iced::advanced::image::allocate(handle, Size::new(1, 1))
-            }));
+    fn callbacks(selection: DateSelection) -> Callbacks<'static, Msg> {
+        Callbacks {
+            selection,
+            time: TimeSelection::new(9, 30),
+            on_change: Some(Box::new(Msg::Changed)),
+            on_change_with_time: None,
+            on_close: Some(Box::new(|| Msg::Closed)),
+            on_today: Some(Box::new(Msg::Today)),
         }
     }
 
-    impl text::Renderer for RecordingRenderer {
-        type Paragraph = ();
-        type Editor = ();
-
-        const ICON_FONT: Font = Font::DEFAULT;
-        const CHECKMARK_ICON: char = '0';
-        const ARROW_DOWN_ICON: char = '0';
-        const SCROLL_UP_ICON: char = '0';
-        const SCROLL_DOWN_ICON: char = '0';
-        const SCROLL_LEFT_ICON: char = '0';
-        const SCROLL_RIGHT_ICON: char = '0';
-        const ICED_LOGO: char = '0';
-
-        fn font(&self) -> Font {
-            Font::default()
-        }
-
-        fn text_size(&self) -> Pixels {
-            Pixels(16.0)
-        }
-
-        fn line_height(&self) -> text::LineHeight {
-            text::LineHeight::default()
-        }
-
-        fn fill_paragraph(
-            &mut self,
-            _paragraph: &Self::Paragraph,
-            _position: Point,
-            _color: Color,
-            _clip_bounds: Rectangle,
-        ) {
-        }
-
-        fn fill_editor(
-            &mut self,
-            _editor: &Self::Editor,
-            _position: Point,
-            _color: Color,
-            _clip_bounds: Rectangle,
-        ) {
-        }
-
-        fn fill_text(
-            &mut self,
-            _text: Text,
-            _position: Point,
-            _color: Color,
-            _clip_bounds: Rectangle,
-        ) {
-            self.texts += 1;
-        }
-    }
-
-    fn overlay_bounds(show_time: bool) -> Rectangle {
-        let overlay = overlay_size(show_time);
-        Rectangle {
-            x: (800.0 - overlay.width) / 2.0,
-            y: (600.0 - overlay.height) / 2.0,
-            width: overlay.width,
-            height: overlay.height,
-        }
-    }
-
-    fn date_cell_center(bounds: Rectangle, date: NaiveDate) -> Point {
-        let grid = grid_rect(bounds);
-        let grid_days = month_grid(date.year(), date.month());
-
-        for (row, week) in grid_days.iter().enumerate() {
-            for (col, grid_day) in week.iter().enumerate() {
-                if grid_day.date == date {
-                    let cell = Rectangle {
-                        x: grid.x + col as f32 * (grid.width / 7.0),
-                        y: grid.y + row as f32 * (grid.height / 6.0),
-                        width: grid.width / 7.0,
-                        height: grid.height / 6.0,
-                    };
-
-                    return Point::new(cell.center_x(), cell.center_y());
-                }
-            }
-        }
-
-        panic!("date {date} not found in month grid");
-    }
-
-    fn month_cell_center(bounds: Rectangle, month: u32) -> Point {
-        let cell = grid_option_rect(grid_rect(bounds), (month - 1) as usize, 3, 4);
-        Point::new(cell.center_x(), cell.center_y())
-    }
-
-    fn year_cell_center(bounds: Rectangle, base_year: i32, year: i32) -> Point {
-        let start = year_page_start(base_year);
-        let index = (year - start) as usize;
-        let cell = grid_option_rect(grid_rect(bounds), index, 3, 4);
-        Point::new(cell.center_x(), cell.center_y())
-    }
-
-    fn key_pressed(
-        key: keyboard::Key,
-        physical_key: keyboard::key::Physical,
-        text: Option<&str>,
-    ) -> Event {
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            modified_key: key.clone(),
-            key,
-            physical_key,
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::default(),
-            text: text.map(Into::into),
-            repeat: false,
-        })
-    }
-
-    fn digit_key_pressed(digit: char) -> Event {
-        let code = match digit {
-            '0' => keyboard::key::Code::Digit0,
-            '1' => keyboard::key::Code::Digit1,
-            '2' => keyboard::key::Code::Digit2,
-            '3' => keyboard::key::Code::Digit3,
-            '4' => keyboard::key::Code::Digit4,
-            '5' => keyboard::key::Code::Digit5,
-            '6' => keyboard::key::Code::Digit6,
-            '7' => keyboard::key::Code::Digit7,
-            '8' => keyboard::key::Code::Digit8,
-            '9' => keyboard::key::Code::Digit9,
-            _ => panic!("unsupported digit"),
-        };
-
-        key_pressed(
-            keyboard::Key::Character(digit.to_string().into()),
-            keyboard::key::Physical::Code(code),
-            Some(&digit.to_string()),
-        )
+    fn run(callbacks: &Callbacks<'_, Msg>, state: &mut State, message: Internal) -> Vec<Msg> {
+        let mut out = Vec::new();
+        callbacks.translate(message, state, &mut out);
+        out
     }
 
     #[test]
-    fn open_picker_exposes_overlay_interaction() {
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            date_picker::<(), iced::Theme, ()>(true, DateSelection::single()),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
-        );
+    fn a_picked_day_is_reported() {
+        let cb = callbacks(DateSelection::single());
+        let mut state = State::default();
 
-        let mut messages = Vec::new();
-        let overlay = overlay_size(false);
-        let cursor = mouse::Cursor::Available(Point::new(
-            400.0,
-            (600.0 - overlay.height) / 2.0 + HEADER_HEIGHT / 2.0,
-        ));
-
-        let (state, statuses) =
-            update(&mut ui, &[], cursor, &mut renderer, &mut messages);
-
-        assert!(statuses.is_empty());
-        assert!(messages.is_empty());
-
-        match state {
-            UiState::Updated {
-                mouse_interaction, ..
-            } => {
-                assert_eq!(mouse_interaction, mouse::Interaction::Pointer);
-            }
-            UiState::Outdated => panic!("date picker UI unexpectedly became outdated"),
-        }
-    }
-
-    #[test]
-    fn open_picker_draws_overlay_content() {
-        let mut renderer = RecordingRenderer::default();
-        let mut ui = UserInterface::build(
-            date_picker::<(), iced::Theme, RecordingRenderer>(true, DateSelection::single()),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
-        );
-
-        let mut messages = Vec::new();
-        let overlay = overlay_size(false);
-        let cursor = mouse::Cursor::Available(Point::new(
-            400.0,
-            (600.0 - overlay.height) / 2.0 + HEADER_HEIGHT / 2.0,
-        ));
-
-        let _ = update(&mut ui, &[], cursor, &mut renderer, &mut messages);
-        ui.draw(
-            &mut renderer,
-            &iced::Theme::TokyoNight,
-            &renderer::Style::default(),
-            cursor,
-        );
-
-        assert!(
-            renderer.quads > 0,
-            "expected the picker overlay to draw quads"
-        );
-        assert!(
-            renderer.texts > 0,
-            "expected the picker overlay to draw text"
+        assert_eq!(
+            run(&cb, &mut state, Internal::Day(date(2026, 12, 14))),
+            [Msg::Changed(DateSelection::with_date(date(2026, 12, 14)))]
         );
     }
 
     #[test]
-    fn nested_open_picker_exposes_overlay_interaction() {
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            container(column![
-                date_picker::<TestMessage, iced::Theme, ()>(true, DateSelection::single(),)
-                    .on_close(|| TestMessage::Closed),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
+    fn a_range_is_reported_only_once_complete() {
+        let cb = callbacks(DateSelection::range());
+        let mut state = State::default();
+
+        let first = run(&cb, &mut state, Internal::Range(DateRange::starting(date(2026, 12, 20))));
+        assert!(first.is_empty());
+        assert_eq!(state.anchor, Some(date(2026, 12, 20)));
+
+        let second = run(
+            &cb,
+            &mut state,
+            Internal::Range(DateRange::new(date(2026, 12, 20), date(2026, 12, 14))),
         );
-
-        let mut messages = Vec::new();
-        let overlay = overlay_size(false);
-        let cursor = mouse::Cursor::Available(Point::new(
-            400.0,
-            (600.0 - overlay.height) / 2.0 + HEADER_HEIGHT / 2.0,
-        ));
-
-        let (state, statuses) =
-            update(&mut ui, &[], cursor, &mut renderer, &mut messages);
-
-        assert!(statuses.is_empty());
-        assert!(messages.is_empty());
-
-        match state {
-            UiState::Updated {
-                mouse_interaction, ..
-            } => {
-                assert_eq!(mouse_interaction, mouse::Interaction::Pointer);
-            }
-            UiState::Outdated => panic!("nested date picker UI unexpectedly became outdated"),
-        }
+        assert_eq!(
+            second,
+            [Msg::Changed(DateSelection::with_range(date(2026, 12, 14), date(2026, 12, 20)))]
+        );
+        assert_eq!(state.anchor, None);
     }
 
     #[test]
-    fn nested_open_picker_close_button_publishes_message() {
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            container(column![
-                date_picker::<TestMessage, iced::Theme, ()>(true, DateSelection::single(),)
-                    .on_close(|| TestMessage::Closed),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
+    fn the_time_is_reported_with_the_selection() {
+        let mut cb = callbacks(DateSelection::with_date(date(2026, 12, 14)));
+        cb.on_change_with_time = Some(Box::new(Msg::ChangedWithTime));
+        let mut state = State::default();
+
+        assert_eq!(
+            run(&cb, &mut state, Internal::Time(Time::from_hms_opt(14, 5, 0).unwrap())),
+            [Msg::ChangedWithTime(
+                DateSelection::with_date(date(2026, 12, 14)),
+                TimeSelection::new(14, 5)
+            )]
         );
 
-        let mut messages = Vec::new();
-        let overlay = overlay_size(false);
-        let bounds = Rectangle {
-            x: (800.0 - overlay.width) / 2.0,
-            y: (600.0 - overlay.height) / 2.0,
-            width: overlay.width,
-            height: overlay.height,
-        };
-        let close_button = footer_button_rects(footer_rect(bounds, false))[2];
-        let cursor =
-            mouse::Cursor::Available(Point::new(close_button.center_x(), close_button.center_y()));
-
-        let _ = update(&mut ui, &[], cursor, &mut renderer, &mut messages);
-        messages.clear();
-
-        let (state, statuses) = update(&mut ui,
-            &[Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))],
-            cursor,
-            &mut renderer,
-            &mut messages,
+        // A later day carries the time the wheels moved to.
+        assert_eq!(
+            run(&cb, &mut state, Internal::Day(date(2026, 12, 15))),
+            [Msg::ChangedWithTime(
+                DateSelection::with_date(date(2026, 12, 15)),
+                TimeSelection::new(14, 5)
+            )]
         );
-
-        assert_eq!(statuses, vec![iced::event::Status::Ignored]);
-        assert_eq!(messages, vec![TestMessage::Closed]);
-
-        match state {
-            UiState::Updated {
-                mouse_interaction, ..
-            } => {
-                assert_eq!(mouse_interaction, mouse::Interaction::Pointer);
-            }
-            UiState::Outdated => panic!("nested date picker UI unexpectedly became outdated"),
-        }
     }
 
     #[test]
-    fn today_button_selects_today_and_publishes_callback() {
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            date_picker::<TestMessage, iced::Theme, ()>(true, DateSelection::single())
-                .on_change(TestMessage::Selection)
-                .on_today(TestMessage::Today),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
-        );
-
-        let mut messages = Vec::new();
-        let bounds = overlay_bounds(false);
-        let today_button = footer_button_rects(footer_rect(bounds, false))[0];
-        let cursor =
-            mouse::Cursor::Available(Point::new(today_button.center_x(), today_button.center_y()));
-
-        let _ = update(&mut ui, &[], cursor, &mut renderer, &mut messages);
-        messages.clear();
-
-        let (_state, _statuses) = update(&mut ui,
-            &[Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))],
-            cursor,
-            &mut renderer,
-            &mut messages,
-        );
-
+    fn today_selects_today_then_reports_it() {
         let today = Local::now().date_naive();
+
+        let cb = callbacks(DateSelection::single());
         assert_eq!(
-            messages,
-            vec![
-                TestMessage::Selection(DateSelection::Single(Some(today))),
-                TestMessage::Today(today),
-            ]
+            run(&cb, &mut State::default(), Internal::Today),
+            [Msg::Changed(DateSelection::with_date(today)), Msg::Today(today)]
+        );
+
+        let cb = callbacks(DateSelection::range());
+        assert_eq!(
+            run(&cb, &mut State::default(), Internal::Today),
+            [Msg::Changed(DateSelection::with_range(today, today)), Msg::Today(today)]
         );
     }
 
     #[test]
-    fn title_navigation_allows_selecting_different_year_and_month() {
-        let initial = NaiveDate::from_ymd_opt(2024, 1, 15).expect("valid initial date");
-        let target = NaiveDate::from_ymd_opt(2026, 7, 10).expect("valid target date");
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            date_picker::<TestMessage, iced::Theme, ()>(true, DateSelection::with_date(initial))
-                .on_change(TestMessage::Selection),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
-        );
-
-        let mut messages = Vec::new();
-        let bounds = overlay_bounds(false);
-        let title_rect = header_title_hit_rect(
-            header_rect(bounds),
-            PickerView::Days,
-            initial.year(),
-            initial.month(),
-        );
-        let title_cursor =
-            mouse::Cursor::Available(Point::new(title_rect.center_x(), title_rect.center_y()));
-
-        let _ = update(&mut ui,
-            &[],
-            title_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-
-        for _ in 0..2 {
-            let (_state, _statuses) = update(&mut ui,
-                &[Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Left,
-                ))],
-                title_cursor,
-                &mut renderer,
-                &mut messages,
-            );
-        }
-
-        assert!(
-            messages.is_empty(),
-            "view switching should not publish selection messages"
-        );
-
-        let year_cursor =
-            mouse::Cursor::Available(year_cell_center(bounds, initial.year(), target.year()));
-        let (_state, _statuses) = update(&mut ui,
-            &[Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))],
-            year_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-
-        assert!(
-            messages.is_empty(),
-            "year selection should only change navigation state"
-        );
-
-        let month_cursor = mouse::Cursor::Available(month_cell_center(bounds, target.month()));
-        let (_state, _statuses) = update(&mut ui,
-            &[Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))],
-            month_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-
-        assert!(
-            messages.is_empty(),
-            "month selection should only change navigation state"
-        );
-
-        let day_cursor = mouse::Cursor::Available(date_cell_center(bounds, target));
-        let (_state, _statuses) = update(&mut ui,
-            &[Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))],
-            day_cursor,
-            &mut renderer,
-            &mut messages,
-        );
+    fn clear_keeps_the_kind_of_selection() {
+        let cb = callbacks(DateSelection::with_range(date(2026, 1, 1), date(2026, 1, 9)));
+        let mut state = State {
+            anchor: Some(date(2026, 1, 3)),
+            ..State::default()
+        };
 
         assert_eq!(
-            messages,
-            vec![TestMessage::Selection(DateSelection::Single(Some(target)))],
+            run(&cb, &mut state, Internal::Clear),
+            [Msg::Changed(DateSelection::range())]
         );
+        assert_eq!(state.anchor, None);
     }
 
     #[test]
-    fn header_padding_keeps_overlay_draggable() {
-        let initial = NaiveDate::from_ymd_opt(2024, 1, 15).expect("valid initial date");
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            date_picker::<TestMessage, iced::Theme, ()>(true, DateSelection::with_date(initial)),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
-        );
+    fn closing_reports_and_forgets_a_half_picked_range() {
+        let cb = callbacks(DateSelection::range());
+        let mut state = State {
+            anchor: Some(date(2026, 1, 3)),
+            ..State::default()
+        };
 
-        let mut messages = Vec::new();
-        let bounds = overlay_bounds(false);
-        let header = header_rect(bounds);
-        let prev = prev_arrow_rect(header);
-        let title =
-            header_title_hit_rect(header, PickerView::Days, initial.year(), initial.month());
-        let cursor = mouse::Cursor::Available(Point::new(
-            (prev.x + prev.width + title.x) / 2.0,
-            title.center_y(),
-        ));
+        assert_eq!(run(&cb, &mut state, Internal::Close), [Msg::Closed]);
+        assert_eq!(state.anchor, None);
+    }
 
-        let (state, statuses) =
-            update(&mut ui, &[], cursor, &mut renderer, &mut messages);
+    #[test]
+    fn nothing_is_reported_without_callbacks() {
+        let cb: Callbacks<'static, Msg> = Callbacks {
+            selection: DateSelection::single(),
+            time: TimeSelection::default(),
+            on_change: None,
+            on_change_with_time: None,
+            on_close: None,
+            on_today: None,
+        };
 
-        assert!(statuses.is_empty());
-        assert!(messages.is_empty());
-
-        match state {
-            UiState::Updated {
-                mouse_interaction, ..
-            } => {
-                assert_eq!(mouse_interaction, mouse::Interaction::Grab);
-            }
-            UiState::Outdated => panic!("date picker UI unexpectedly became outdated"),
+        for message in [
+            Internal::Day(date(2026, 1, 1)),
+            Internal::Today,
+            Internal::Clear,
+            Internal::Close,
+        ] {
+            assert!(run(&cb, &mut State::default(), message).is_empty());
         }
     }
 
     #[test]
-    fn time_fields_accept_typed_digits() {
-        let selected = NaiveDate::from_ymd_opt(2024, 1, 15).expect("valid selected date");
-        let mut renderer = ();
-        let mut ui = UserInterface::build(
-            date_picker::<TestMessage, iced::Theme, ()>(true, DateSelection::with_date(selected))
-                .initial_time(TimeSelection::new(15, 42))
-                .show_time()
-                .on_change_with_time(TestMessage::SelectionWithTime),
-            Size::new(800.0, 600.0),
-            Cache::default(),
-            &mut renderer,
-        );
-
-        let mut messages = Vec::new();
-        let bounds = overlay_bounds(true);
-        let time = time_rect(bounds);
-        let hour_cursor = mouse::Cursor::Available(Point::new(
-            hour_rect(time).center_x(),
-            hour_rect(time).center_y(),
-        ));
-        let minute_cursor = mouse::Cursor::Available(Point::new(
-            minute_rect(time).center_x(),
-            minute_rect(time).center_y(),
-        ));
-
-        let _ = update(&mut ui,
-            &[],
-            hour_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-        let _ = update(&mut ui,
-            &[
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            hour_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-        messages.clear();
-
-        let _ = update(&mut ui,
-            &[digit_key_pressed('0')],
-            hour_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-        assert!(messages.is_empty());
-
-        let _ = update(&mut ui,
-            &[digit_key_pressed('7')],
-            hour_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-        assert_eq!(
-            messages,
-            vec![TestMessage::SelectionWithTime(
-                DateSelection::Single(Some(selected)),
-                TimeSelection::new(19, 42),
-            )],
-        );
-
-        let _ = update(&mut ui,
-            &[
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            ],
-            minute_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-        messages.clear();
-
-        let _ = update(&mut ui,
-            &[digit_key_pressed('5')],
-            minute_cursor,
-            &mut renderer,
-            &mut messages,
-        );
-        assert_eq!(
-            messages,
-            vec![TestMessage::SelectionWithTime(
-                DateSelection::Single(Some(selected)),
-                TimeSelection::new(19, 5),
-            )],
-        );
-    }
-
-    #[test]
-    fn default_style_uses_primary_color_for_today_text() {
-        let style = default_style(&iced::Theme::TokyoNight, Status::Active);
-
-        assert_eq!(style.today_text_color, style.selected_background);
-    }
-}
-
-fn colon_rect(tr: Rectangle) -> Rectangle {
-    let bh = 30.0;
-    Rectangle {
-        x: time_row_start(tr) + 40.0,
-        y: tr.y + (tr.height - bh) / 2.0,
-        width: 14.0,
-        height: bh,
-    }
-}
-
-fn minute_rect(tr: Rectangle) -> Rectangle {
-    let bh = 30.0;
-    Rectangle {
-        x: time_row_start(tr) + 54.0,
-        y: tr.y + (tr.height - bh) / 2.0,
-        width: 40.0,
-        height: bh,
-    }
-}
-
-fn ampm_rect(tr: Rectangle) -> Rectangle {
-    let bh = 30.0;
-    Rectangle {
-        x: time_row_start(tr) + 102.0,
-        y: tr.y + (tr.height - bh) / 2.0,
-        width: 72.0,
-        height: bh,
-    }
-}
-
-// ── Date helpers ──────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy)]
-struct GridDay {
-    date: NaiveDate,
-    is_current_month: bool,
-}
-
-/// Builds a Sunday-anchored 6×7 grid for the given year/month.
-fn month_grid(year: i32, month: u32) -> [[GridDay; 7]; 6] {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid date");
-    // num_days_from_monday(): Mon=0 … Sun=6. Convert to Sun=0 … Sat=6:
-    let start_col = (first.weekday().num_days_from_monday() + 1) % 7;
-
-    let dummy = GridDay {
-        date: first,
-        is_current_month: true,
-    };
-    let mut grid = [[dummy; 7]; 6];
-
-    // Walk backwards from the first day of the month
-    let start_date = first - chrono::Duration::days(start_col as i64);
-    let mut current = start_date;
-
-    for row in &mut grid {
-        for cell in row {
-            let is_current = current.month() == month && current.year() == year;
-            *cell = GridDay {
-                date: current,
-                is_current_month: is_current,
-            };
-            current = current.succ_opt().unwrap_or(current);
-        }
-    }
-    grid
-}
-
-/// Returns the `NaiveDate` for the grid cell at `pos`, or `None` if outside.
-fn hit_test_grid(grid: Rectangle, pos: Point, year: i32, month: u32) -> Option<NaiveDate> {
-    if !grid.contains(pos) {
-        return None;
-    }
-    let col = ((pos.x - grid.x) / (grid.width / 7.0)) as usize;
-    let row = ((pos.y - grid.y) / (grid.height / 6.0)) as usize;
-    if col >= 7 || row >= 6 {
-        return None;
-    }
-    Some(month_grid(year, month)[row][col].date)
-}
-
-fn hit_test_option_grid(grid: Rectangle, pos: Point, columns: usize, rows: usize) -> Option<usize> {
-    if !grid.contains(pos) {
-        return None;
-    }
-
-    let col = ((pos.x - grid.x) / (grid.width / columns as f32)) as usize;
-    let row = ((pos.y - grid.y) / (grid.height / rows as f32)) as usize;
-
-    if col >= columns || row >= rows {
-        return None;
-    }
-
-    Some(row * columns + col)
-}
-
-fn hit_test_month_grid(grid: Rectangle, pos: Point) -> Option<u32> {
-    let index = hit_test_option_grid(grid, pos, 3, 4)?;
-    Some(index as u32 + 1)
-}
-
-fn hit_test_year_grid(grid: Rectangle, pos: Point, view_year: i32) -> Option<i32> {
-    let index = hit_test_option_grid(grid, pos, 3, 4)?;
-    Some(year_page_start(view_year) + index as i32)
-}
-
-/// Adds `delta` months to (year, month), wrapping the year as needed.
-fn add_months(year: i32, month: u32, delta: i32) -> (i32, u32) {
-    let total = year * 12 + month as i32 - 1 + delta;
-    (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
-}
-
-fn grid_option_rect(bounds: Rectangle, index: usize, columns: usize, rows: usize) -> Rectangle {
-    let col = index % columns;
-    let row = index / columns;
-    let cell_w = bounds.width / columns as f32;
-    let cell_h = bounds.height / rows as f32;
-
-    Rectangle {
-        x: bounds.x + col as f32 * cell_w,
-        y: bounds.y + row as f32 * cell_h,
-        width: cell_w,
-        height: cell_h,
-    }
-}
-
-fn year_page_start(view_year: i32) -> i32 {
-    view_year - 4
-}
-
-fn header_title(view_mode: PickerView, year: i32, month: u32) -> String {
-    match view_mode {
-        PickerView::Days => format_month_year(year, month),
-        PickerView::Months => year.to_string(),
-        PickerView::Years => {
-            let start = year_page_start(year);
-            format!("{start} - {}", start + 11)
-        }
-    }
-}
-
-fn format_month_year(year: i32, month: u32) -> String {
-    const NAMES: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    format!("{} {year}", NAMES[(month - 1) as usize])
-}
-
-fn month_abbrev(month: u32) -> &'static str {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-
-    MONTHS[(month - 1) as usize]
-}
-
-/// Converts a 24-hour value to `(12h, is_pm)`.
-fn to_12h(hour: u32) -> (u32, bool) {
-    let is_pm = hour >= 12;
-    let h = match hour % 12 {
-        0 => 12,
-        h => h,
-    };
-    (h, is_pm)
-}
-
-// ── Style / Catalog ───────────────────────────────────────────────────────────
-
-/// Interaction status for style queries.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Status {
-    Active,
-    Hovered,
-}
-
-/// Visual style for the date picker.
-#[derive(Debug, Clone, Copy)]
-pub struct Style {
-    /// Panel background colour.
-    pub background: Color,
-    /// Panel border.
-    pub border: Border,
-    /// Drop shadow.
-    pub shadow: Shadow,
-    /// Header background colour.
-    pub header_background: Color,
-    /// Default text colour.
-    pub text_color: Color,
-    /// Dimmed text colour (other-month days, day-of-week labels).
-    pub dim_text_color: Color,
-    /// Background for today's cell.
-    pub today_background: Color,
-    /// Text colour for today's cell.
-    pub today_text_color: Color,
-    /// Background for selected / endpoint cells.
-    pub selected_background: Color,
-    /// Text colour for selected / endpoint cells.
-    pub selected_text_color: Color,
-    /// Background for cells inside a range (between endpoints).
-    pub range_background: Color,
-    /// Border drawn around hovered (unselected) cells.
-    pub hover_border: Border,
-    /// Header month/year label colour.
-    pub header_text_color: Color,
-    /// Arrow glyph colour.
-    pub arrow_color: Color,
-    /// Background behind an arrow on hover.
-    pub arrow_hover_background: Color,
-    /// Footer button text colour.
-    pub footer_button_text_color: Color,
-    /// Footer button hover background.
-    pub footer_button_hover_background: Color,
-    /// Background of hour/minute spinner boxes.
-    pub time_background: Color,
-    /// Border of hour/minute spinner boxes.
-    pub time_border: Border,
-    /// Background of the active AM or PM button.
-    pub time_active_background: Color,
-    /// Text colour of the active AM or PM button.
-    pub time_active_text_color: Color,
-}
-
-/// Theme catalog trait — mirrors the pattern used by [`collapsible`].
-pub trait Catalog {
-    type Class<'a>;
-    fn default<'a>() -> Self::Class<'a>;
-    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style;
-}
-
-/// Type alias for a style closure.
-pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Status) -> Style + 'a>;
-
-impl Catalog for iced::Theme {
-    type Class<'a> = StyleFn<'a, Self>;
-
-    fn default<'a>() -> Self::Class<'a> {
-        Box::new(default_style)
-    }
-
-    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style {
-        class(self, status)
-    }
-}
-
-/// Default style derived from the current iced [`Theme`].
-pub fn default_style(theme: &iced::Theme, _status: Status) -> Style {
-    let p = theme.palette();
-    Style {
-        background: p.background.weak.color,
-        border: Border {
-            color: p.background.strong.color,
-            width: 1.5,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.32),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 22.0,
-        },
-        header_background: p.background.strong.color,
-        text_color: p.background.weak.text,
-        dim_text_color: Color {
-            a: 0.48,
-            ..p.background.weak.text
-        },
-        today_background: Color::from_rgb8(0xCC, 0xE5, 0xFF),
-        today_text_color: p.primary.base.color,
-        selected_background: p.primary.base.color,
-        selected_text_color: p.primary.base.text,
-        range_background: Color::from_rgba(
-            p.primary.base.color.r,
-            p.primary.base.color.g,
-            p.primary.base.color.b,
-            0.18,
-        ),
-        hover_border: Border {
-            color: p.primary.base.color,
-            width: 1.5,
-            radius: 4.0.into(),
-        },
-        header_text_color: p.background.strong.text,
-        arrow_color: p.background.strong.text,
-        arrow_hover_background: p.background.base.color,
-        footer_button_text_color: p.primary.base.color,
-        footer_button_hover_background: p.background.strong.color,
-        time_background: p.background.base.color,
-        time_border: Border {
-            color: p.background.strong.color,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        time_active_background: p.primary.base.color,
-        time_active_text_color: p.primary.base.text,
+    fn times_round_trip_and_clamp() {
+        let time = TimeSelection::new(23, 59);
+        assert_eq!(TimeSelection::from_time(time.to_time()), time);
+        assert_eq!(TimeSelection::new(40, 90), TimeSelection::new(23, 59));
     }
 }
