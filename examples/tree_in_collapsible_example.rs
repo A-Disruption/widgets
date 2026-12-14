@@ -4,7 +4,7 @@ use iced::{Alignment, Element, Task, Theme};
 use std::collections::HashSet;
 use widgets::collapsible::collapsible;
 use widgets::collapsible_group;
-use widgets::tree::{DropInfo, DropPosition, branch, tree_handle};
+use widgets::tree::{DropInfo, DropPosition, branch, tree};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -75,7 +75,7 @@ impl App {
     }
 
     pub fn view(&self) -> Element<Message> {
-        let tree_widget = tree_handle(vec![
+        let tree_widget = tree(vec![
             branch(button("Fruit").on_press(Message::ButtonPressed))
                 .with_id(10)
                 .block_dragging()
@@ -112,7 +112,7 @@ impl App {
         .on_drop(Message::HandleBranchDropped)
         .on_select(Message::TreeSelect);
 
-        let tree_widget1 = tree_handle(vec![
+        let tree_widget1 = tree(vec![
             branch(button("Fruit").on_press(Message::ButtonPressed))
                 .with_id(10)
                 .block_dragging()

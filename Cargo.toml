@@ -50,7 +50,7 @@ popover = ["anchor", "animation"]
 toast = ["anchor", "animation", "lucide"]
 # `tree` and `collapsible` draw their default disclosure chevron from the
 # embedded Lucide font, the same one `menu` uses.
-tree = ["lucide"]
+tree = ["lucide", "animation"]
 color_picker_two = []
 collapsible = ["lucide"]
 # A date picker window, built from `calendar`, `time_picker` and `layer`.

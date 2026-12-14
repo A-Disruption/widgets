@@ -351,6 +351,8 @@ pub mod tree {
 
             accept_drop_indicator_color: s.primary,
             deny_drop_indicator_color: s.error,
+            // Trees sit on the plain surface; pinned parent rows match it.
+            sticky_background: s.surface,
         }
     }
 }

@@ -6,7 +6,8 @@ use iced::{
     },
 };
 use std::collections::HashSet;
-use widgets::tree::{DropInfo, DropPosition, branch, tree_handle};
+use widgets::animation::Motion;
+use widgets::tree::{DropInfo, DropPosition, branch, tree};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -77,27 +78,30 @@ impl App {
     }
 
     pub fn view(&self) -> Element<Message> {
-        let tree_widget = tree_handle(vec![
+        let tree_widget = tree(vec![
             branch(button("Fruit").on_press(Message::ButtonPressed))
                 .with_id(10)
+                .label("Fruit")
                 .block_dragging()
                 .with_children(vec![
-                    branch(text("Strawberries")).with_id(1),
-                    branch(text("Blueberries")).with_id(2),
+                    branch(text("Strawberries")).with_id(1).label("Strawberries"),
+                    branch(text("Blueberries")).with_id(2).label("Blueberries"),
                     branch(container(text("Citrus")).padding(5))
                         .with_id(3)
+                        .label("Citrus")
                         .with_children(vec![
-                            branch(text("Oranges")).with_id(4),
-                            branch(text("Lemons")).with_id(5),
+                            branch(text("Oranges")).with_id(4).label("Oranges"),
+                            branch(text("Lemons")).with_id(5).label("Lemons"),
                         ])
                         .accepts_drops(),
                 ])
                 .accepts_drops(),
             branch(button("Vegetables").on_press(Message::ButtonPressed))
                 .with_id(6)
+                .label("Vegetables")
                 .with_children(vec![
-                    branch(text("Carrots")).with_id(7),
-                    branch(text("Broccoli")).with_id(8),
+                    branch(text("Carrots")).with_id(7).label("Carrots"),
+                    branch(text("Broccoli")).with_id(8).label("Broccoli"),
                 ])
                 .accepts_drops(),
             branch(
@@ -111,6 +115,8 @@ impl App {
             .with_id(19)
             .accepts_drops(),
         ])
+        .motion(Motion::QUICK)
+        .sticky_parents(true)
         .on_drop(Message::HandleBranchDropped)
         .on_select(Message::TreeSelect);
 

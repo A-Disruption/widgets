@@ -1,6 +1,109 @@
+//! A tree of rows that expand, collapse, select and reorder by drag and drop.
+//!
+//! Each row is a [`Branch`]: any widget as its content, plus its children.
+//! [`tree`] lays the branches out as an indented list with a chevron on every
+//! row that has children, and guide lines that join children to their parent.
+//!
+//! # Ids
+//!
+//! Give every branch an id with [`Branch::with_id`]. The tree reports rows by
+//! these ids — in [`on_select`](Tree::on_select), [`on_drop`](Tree::on_drop),
+//! [`on_toggle`](Tree::on_toggle) and [`on_focus`](Tree::on_focus) — and keys
+//! its own state on them, so which rows are open survives the application
+//! rebuilding the tree. A branch with no id still shows and selects, but it
+//! is reported by its position, which moves, and it neither animates nor
+//! reports `on_toggle`.
+//!
+//! # What the tree keeps
+//!
+//! The application owns the branches; the tree keeps how they are shown.
+//! Which rows are expanded, selected and focused lives in the tree's state,
+//! and is reported rather than passed back in.
+//! Every row starts open unless
+//! [`initially_expanded`](Tree::initially_expanded) names the ones that do. A drop reorders the rows straight away and reports the move through
+//! `on_drop`, so the application can apply it to its own data. Call
+//! [`reset_order_state`](Tree::reset_order_state) when the application's
+//! order should win again.
+//!
+//! # Mouse
+//!
+//! - A click selects a row, and Ctrl (⌘ on macOS) adds or removes it.
+//!   Dragging with Ctrl held draws a rubber band that selects every row it
+//!   touches.
+//! - The chevron opens and closes a row.
+//! - Dragging a row — or every selected row — moves it before, after or into
+//!   another. Rows marked [`accepts_drops`](Branch::accepts_drops) take
+//!   children; [`block_dragging`](Branch::block_dragging) pins a row in place;
+//!   [`on_can_drop`](Tree::on_can_drop) refuses a drop, which is then drawn
+//!   in [`Style::deny_drop_indicator_color`].
+//!
+//! # Keyboard
+//!
+//! A click on the tree gives it the keyboard, and a click anywhere else takes
+//! it away. A focus ring then follows the keyboard, but only once it moves
+//! by keyboard.
+//!
+//! | Key | Does |
+//! |---|---|
+//! | ↑ / ↓ | Moves to the previous or next row |
+//! | Home / End | Moves to the first or last row |
+//! | Page Up / Page Down | Moves by a screenful of rows |
+//! | → | Opens a closed row, or else moves into its first child |
+//! | ← | Closes an open row, or else moves up to its parent |
+//! | Enter / Space | Selects the row; Ctrl toggles it, Shift extends to it |
+//! | Letters | Jump to the next row whose [`label`](Branch::label) starts with what was typed |
+//! | Escape | Cancels a drag or a rubber-band selection |
+//!
+//! Type-ahead needs labels because a row's content can be any widget, which
+//! the tree cannot read text from.
+//!
+//! # Looks
+//!
+//! Rows are rounded and inset from the tree's edges. Hover fades in a state
+//! layer, the selection is a filled row, and the focus ring is drawn only for
+//! the keyboard. [`motion`](Tree::motion) animates rows opening and closing
+//! (off by default), and [`sticky_parents`](Tree::sticky_parents) pins the
+//! parents of the rows at the top of a scrolled view.
+//!
+//! Colors and shapes come from [`Style`]: [`Tree::style`] takes a function of
+//! the theme, and `crate::m3::tree::material` is the Material 3 version.
+//!
+//! # Example
+//! ```no_run
+//! use iced::Widget as _;
+//! use iced::widget::{scrollable, text};
+//! use std::collections::HashSet;
+//! use widgets::animation::Motion;
+//! use widgets::tree::{DropInfo, branch, tree};
+//!
+//! #[derive(Debug, Clone)]
+//! enum Message {
+//!     Selected(HashSet<usize>),
+//!     Dropped(DropInfo),
+//! }
+//!
+//! let files = tree(vec![
+//!     branch(text("src"))
+//!         .with_id(1)
+//!         .label("src")
+//!         .accepts_drops()
+//!         .with_children(vec![
+//!             branch(text("main.rs")).with_id(2).label("main.rs"),
+//!             branch(text("lib.rs")).with_id(3).label("lib.rs"),
+//!         ]),
+//!     branch(text("Cargo.toml")).with_id(4).label("Cargo.toml"),
+//! ])
+//! .motion(Motion::QUICK)
+//! .sticky_parents(true)
+//! .on_select(Message::Selected)
+//! .on_drop(Message::Dropped);
+//!
+//! let _view: iced::Element<'_, Message> = scrollable(files).boxed();
+//! ```
+
 use iced::Widget as _;
 use iced::{
-    Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Vector,
+    Border, Color, Element, Event, Length, Padding, Pixels, Point, Rectangle, Size, Vector,
     advanced::{
         Layout, Shell, Widget, layout, renderer,
         widget,
@@ -14,6 +117,7 @@ use iced::{
 };
 use std::collections::{HashMap, HashSet};
 
+use crate::animation::Motion;
 use crate::lucide;
 
 // Constants for layout
@@ -31,18 +135,40 @@ const DRAG_THRESHOLD: f32 = 5.0; // Minimum distance to start drag
 const NO_EXTERNAL_ID: usize = usize::MAX;
 /// How long a row's hover fill takes to fade in or out.
 const HOVER_FADE: Duration = Duration::from_millis(120);
+/// How long a pause in typing starts a new type-ahead search.
+const TYPE_AHEAD_RESET: Duration = Duration::from_millis(900);
+/// How much of the view pinned parent rows may cover, at most.
+const MAX_PINNED_SHARE: f32 = 0.5;
 
-/// Creates a new [`TreeHandle`] with the given root branches.
-pub fn tree_handle<'a, Message, Theme, Renderer>(
+/// Creates a new [`Tree`] with the given root branches.
+pub fn tree<'a, Message, Theme, Renderer>(
     roots: impl IntoIterator<Item = Branch<'a, Message, Theme, Renderer>>,
-) -> TreeHandle<'a, Message, Theme, Renderer>
+) -> Tree<'a, Message, Theme, Renderer>
 where
     Message: Clone,
     Theme: Catalog,
     Renderer: iced::advanced::Renderer + iced::advanced::text::Renderer,
 {
-    TreeHandle::new(roots)
+    Tree::new(roots)
 }
+
+/// Creates a new [`Tree`] with the given root branches.
+#[deprecated(since = "0.2.0", note = "renamed to `tree`")]
+pub fn tree_handle<'a, Message, Theme, Renderer>(
+    roots: impl IntoIterator<Item = Branch<'a, Message, Theme, Renderer>>,
+) -> Tree<'a, Message, Theme, Renderer>
+where
+    Message: Clone,
+    Theme: Catalog,
+    Renderer: iced::advanced::Renderer + iced::advanced::text::Renderer,
+{
+    Tree::new(roots)
+}
+
+/// The old name of [`Tree`].
+#[deprecated(since = "0.2.0", note = "renamed to `Tree`")]
+pub type TreeHandle<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> =
+    Tree<'a, Message, Theme, Renderer>;
 
 /// Creates a new [`Branch`] with the given content element.
 pub fn branch<'a, Message, Theme, Renderer>(
@@ -56,6 +182,7 @@ pub fn branch<'a, Message, Theme, Renderer>(
         align_y: iced::Alignment::Center,
         accepts_drops: false,
         draggable: true,
+        label: None,
     }
 }
 
@@ -74,7 +201,7 @@ pub enum DropPosition {
 }
 
 #[allow(missing_debug_implementations)]
-pub struct TreeHandle<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer>
+pub struct Tree<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer>
 where
     Message: Clone,
     Theme: Catalog,
@@ -90,8 +217,7 @@ where
     line_height: f32,
     /// Whether a drop target opens a gap in the list or is drawn as a line.
     reflow_on_drop: bool,
-    padding_x: f32,
-    padding_y: f32,
+    padding: Padding,
     on_drop: Option<Box<dyn Fn(DropInfo) -> Message + 'a>>,
     on_select: Option<Box<dyn Fn(HashSet<usize>) -> Message + 'a>>,
     on_can_drop: Option<Box<dyn Fn(&[usize], Option<usize>, &DropPosition) -> bool + 'a>>,
@@ -102,12 +228,55 @@ where
     collapse_icon: Option<Element<'a, Message, Theme, Renderer>>,
     line_x_offset: f32,
     class: Theme::Class<'a>,
-    easing: Easing,
-    animation_duration: Option<Duration>,
+    motion: Motion,
     on_toggle: Option<Box<dyn Fn(usize, bool) -> Message + 'a>>,
     /// Reports the row the keyboard is on, by external id.
     on_focus: Option<Box<dyn Fn(Option<usize>) -> Message + 'a>>,
     initially_expanded_ext_ids: Option<HashSet<usize>>,
+    /// Whether parent rows stay pinned at the top of a scrolled view.
+    sticky_parents: bool,
+}
+
+/// A visible row and where the layout put it.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    index: usize,
+    id: usize,
+    parent: Option<usize>,
+    depth: u16,
+    y: f32,
+    height: f32,
+}
+
+/// A parent row pinned at the top of the view.
+#[derive(Debug, Clone, Copy)]
+struct Pinned {
+    /// Index into the branches and their content.
+    index: usize,
+    id: usize,
+    depth: u16,
+    /// Where the row really is.
+    row_y: f32,
+    /// Where it is drawn.
+    y: f32,
+    height: f32,
+    /// The bottom of the pinned row above. A row pushed up by the end of its
+    /// subtree slides under that row rather than over it.
+    clip: f32,
+}
+
+impl Pinned {
+    /// The part of the row that shows.
+    fn bounds(&self, tree: Rectangle) -> Rectangle {
+        let top = self.y.max(self.clip);
+
+        Rectangle {
+            x: tree.x,
+            y: top,
+            width: tree.width,
+            height: (self.y + self.height - top).max(0.0),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +290,7 @@ struct Branch_ {
     draggable: bool,
     align_x: iced::Alignment,
     align_y: iced::Alignment,
+    label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +344,15 @@ struct TreeState {
     /// doubles the selection, so pointer presses hide it and arrow keys bring
     /// it back.
     focus_visible: bool,
+    /// Whether the last press landed on the tree, which is what gives it the
+    /// keyboard. Without it every arrow key pressed in a text field elsewhere
+    /// also moved the tree.
+    active: bool,
+    /// What type-ahead has collected, and when the last key came.
+    type_ahead: String,
+    type_ahead_at: Option<Instant>,
+    /// The pinned row under the cursor, to repaint its hover when it changes.
+    pinned_hover: Option<usize>,
 
     // Drag state
     drag_pending: Option<DragPending>,
@@ -237,13 +416,13 @@ struct SelectionRect {
     initial_selection: HashSet<usize>, // Items selected before drag started
 }
 
-impl<'a, Message, Theme, Renderer> TreeHandle<'a, Message, Theme, Renderer>
+impl<'a, Message, Theme, Renderer> Tree<'a, Message, Theme, Renderer>
 where
     Message: Clone,
     Theme: Catalog,
     Renderer: iced::advanced::Renderer + iced::advanced::text::Renderer,
 {
-    /// Creates a new [`TreeHandle`] from root branches.
+    /// Creates a new [`Tree`] from root branches.
     pub fn new<'b>(roots: impl IntoIterator<Item = Branch<'a, Message, Theme, Renderer>>) -> Self {
         // So the default chevron renders even if the application never
         // registered `lucide::FONT_BYTES` itself.
@@ -286,6 +465,7 @@ where
                 draggable: branch.draggable,
                 align_x: branch.align_x,
                 align_y: branch.align_y,
+                label: branch.label,
             });
 
             let size_hint = branch.content.size();
@@ -343,8 +523,12 @@ where
             indent: 20.0,
             line_height: DEFAULT_LINE_HEIGHT,
             reflow_on_drop: false,
-            padding_x: 10.0,
-            padding_y: 5.0,
+            padding: Padding {
+                top: 5.0,
+                right: 10.0,
+                bottom: 5.0,
+                left: 10.0,
+            },
             on_drop: None,
             on_select: None,
             on_can_drop: None,
@@ -355,11 +539,13 @@ where
             collapse_icon: None,
             line_x_offset: 0.0,
             class: Theme::default(),
-            easing: Easing::EaseInOut,
-            animation_duration: None,
+            // Instant, but keeping the easing the deprecated `quick`, `slow`
+            // and `duration` always used.
+            motion: Motion::NONE.easing(Easing::EaseInOut),
             on_toggle: None,
             on_focus: None,
             initially_expanded_ext_ids: None,
+            sticky_parents: false,
         }
     }
 
@@ -407,7 +593,7 @@ where
 
     /// How much vertical space the drop indicator takes out of the list.
     ///
-    /// Zero unless [`TreeHandle::reflow_on_drop`] asked for the ghost row, in
+    /// Zero unless [`Tree::reflow_on_drop`] asked for the ghost row, in
     /// which case it is a full line. Every place that opens a gap for the
     /// indicator — the layout pass, the drag simulation that keeps hit-testing
     /// in step with it, and the draw pass — goes through here, so the two
@@ -497,7 +683,7 @@ where
     }
 
     /// Sets the class of the [`Tree`].
-    /// Sets the style of the [`TreeHandle`].
+    /// Sets the style of the [`Tree`].
     pub fn style(mut self, style: impl Fn(&Theme) -> Style + 'a) -> Self
     where
         Theme::Class<'a>: From<StyleFn<'a, Theme>>,
@@ -506,52 +692,89 @@ where
         self
     }
 
-    /// Sets the style class of the [`TreeHandle`].
+    /// Sets the style class of the [`Tree`].
     pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
         self.class = class.into();
         self
     }
 
-    /// Sets the padding of the cells of the [`Tree`].
-    pub fn padding(self, padding: impl Into<Pixels>) -> Self {
-        let padding = padding.into();
-        self.padding_x(padding).padding_y(padding)
-    }
-
-    /// Sets the horizontal padding of the cells of the [`Tree`].
-    pub fn padding_x(mut self, padding: impl Into<Pixels>) -> Self {
-        self.padding_x = padding.into().0;
+    /// Sets the space between the tree's edges and its rows.
+    ///
+    /// Defaults to 5 above and below and 10 at the sides.
+    pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
+        self.padding = padding.into();
         self
     }
 
-    /// Sets the vertical padding of the cells of the [`Tree`].
+    /// Sets the horizontal padding of the [`Tree`].
+    #[deprecated(since = "0.2.0", note = "use `padding(Padding::ZERO.horizontal(..))`")]
+    pub fn padding_x(mut self, padding: impl Into<Pixels>) -> Self {
+        let padding = padding.into().0;
+        self.padding.left = padding;
+        self.padding.right = padding;
+        self
+    }
+
+    /// Sets the vertical padding of the [`Tree`].
+    #[deprecated(since = "0.2.0", note = "use `padding(Padding::ZERO.vertical(..))`")]
     pub fn padding_y(mut self, padding: impl Into<Pixels>) -> Self {
-        self.padding_y = padding.into().0;
+        let padding = padding.into().0;
+        self.padding.top = padding;
+        self.padding.bottom = padding;
+        self
+    }
+
+    /// Sets how branches animate open and closed. Only the duration and
+    /// easing are used; rows do not slide.
+    ///
+    /// Defaults to [`Motion::NONE`]: branches open instantly.
+    /// [`Motion::QUICK`] matches the crate's menus.
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Opens and closes branches instantly. This is the default.
+    pub fn no_animation(mut self) -> Self {
+        self.motion = Motion::NONE;
         self
     }
 
     /// Sets the easing function for expand/collapse animation.
+    #[deprecated(since = "0.2.0", note = "use `motion(Motion::QUICK.easing(..))`")]
     pub fn easing(mut self, easing: Easing) -> Self {
-        self.easing = easing;
+        self.motion.easing = easing;
         self
     }
 
-    /// Sets the animation duration to 200ms (quick).
+    /// Animates branches over 200ms.
+    #[deprecated(since = "0.2.0", note = "use `motion(Motion::QUICK)`")]
     pub fn quick(mut self) -> Self {
-        self.animation_duration = Some(Duration::from_millis(200));
+        self.motion = Motion::NONE
+            .duration(Duration::from_millis(200))
+            .easing(self.motion.easing);
         self
     }
 
-    /// Sets the animation duration to 400ms (slow).
+    /// Animates branches over 400ms.
+    #[deprecated(since = "0.2.0", note = "use `motion(Motion::SMOOTH.duration(..))`")]
     pub fn slow(mut self) -> Self {
-        self.animation_duration = Some(Duration::from_millis(400));
+        self.motion = Motion::NONE
+            .duration(Duration::from_millis(400))
+            .easing(self.motion.easing);
         self
     }
 
     /// Sets a custom animation duration.
+    #[deprecated(since = "0.2.0", note = "use `motion(Motion::QUICK.duration(..))`")]
     pub fn duration(mut self, duration: Duration) -> Self {
-        self.animation_duration = Some(duration);
+        self.motion = Motion::NONE.duration(duration).easing(self.motion.easing);
         self
+    }
+
+    /// The expand/collapse duration, or `None` to toggle instantly.
+    fn animation_duration(&self) -> Option<Duration> {
+        (!self.motion.is_instant()).then_some(self.motion.duration)
     }
 
     /// Sets a callback fired when a branch is expanded or collapsed.
@@ -568,6 +791,264 @@ where
     pub fn initially_expanded(mut self, ids: HashSet<usize>) -> Self {
         self.initially_expanded_ext_ids = Some(ids);
         self
+    }
+
+    /// Keeps the rows of the parents you are scrolled into pinned at the top
+    /// of the view, so a long subtree still shows where it belongs — the way
+    /// an editor's outline does.
+    ///
+    /// Only does anything inside a `scrollable`. Pinned rows sit on
+    /// [`Style::sticky_background`], take at most half the view, and step
+    /// aside while a drag or an expand animation runs. Clicking one selects
+    /// it; its chevron collapses it.
+    pub fn sticky_parents(mut self, sticky: bool) -> Self {
+        self.sticky_parents = sticky;
+        self
+    }
+
+    /// Every visible row and where it sits, top to bottom, while nothing is
+    /// being dragged or animated — the only time rows sit where the layout put
+    /// them.
+    fn rows(&self, state: &TreeState, ordered: &[usize], bounds: Rectangle) -> Vec<Row> {
+        let mut y = bounds.y + self.padding.top;
+        let mut rows = Vec::new();
+
+        for &index in ordered {
+            if index >= self.branches.len()
+                || !state.visible_branches.get(index).copied().unwrap_or(false)
+            {
+                continue;
+            }
+
+            let (id, parent, depth) = self.get_branch_info(index, state);
+            let height = state
+                .branch_heights
+                .get(index)
+                .copied()
+                .unwrap_or(self.line_height);
+
+            rows.push(Row {
+                index,
+                id,
+                parent,
+                depth,
+                y,
+                height,
+            });
+
+            y += height + self.spacing;
+        }
+
+        rows
+    }
+
+    /// The parent rows pinned at the top of `viewport`, outermost first.
+    ///
+    /// Each one is the ancestor, at its own level, of the first row the
+    /// stack above it does not cover. A pinned row is pushed up by the end of
+    /// its subtree, so it scrolls away with its last child instead of
+    /// covering the next parent.
+    fn pinned_rows(
+        &self,
+        state: &TreeState,
+        ordered: &[usize],
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) -> Vec<Pinned> {
+        if !self.sticky_parents
+            || state.drag_active.is_some()
+            || !state.branch_animations.is_empty()
+        {
+            return Vec::new();
+        }
+
+        let rows = self.rows(state, ordered, bounds);
+        let position: HashMap<usize, usize> =
+            rows.iter().enumerate().map(|(k, row)| (row.id, k)).collect();
+
+        let top = viewport.y.max(bounds.y);
+        let mut line = top;
+        let mut pinned: Vec<Pinned> = Vec::new();
+
+        while line - top < viewport.height * MAX_PINNED_SHARE {
+            let Some(first) = rows.iter().position(|row| row.y + row.height > line) else {
+                break;
+            };
+
+            let mut chain = vec![first];
+            let mut parent = rows[first].parent;
+            while let Some(id) = parent {
+                let Some(&k) = position.get(&id) else {
+                    break;
+                };
+                chain.push(k);
+                parent = rows[k].parent;
+            }
+            chain.reverse();
+
+            let Some(&k) = chain.get(pinned.len()) else {
+                break;
+            };
+            let row = rows[k];
+
+            if row.y >= line
+                || !self.branches[row.index].has_children
+                || !state.expanded.contains(&row.id)
+            {
+                break;
+            }
+
+            let descendants = rows[k + 1..]
+                .iter()
+                .take_while(|other| other.depth > row.depth)
+                .count();
+            let last = rows[k + descendants];
+            let subtree_bottom = last.y + last.height;
+
+            pinned.push(Pinned {
+                index: row.index,
+                id: row.id,
+                depth: row.depth,
+                row_y: row.y,
+                y: line.min(subtree_bottom - row.height),
+                height: row.height,
+                clip: line,
+            });
+
+            line += row.height;
+        }
+
+        pinned
+    }
+
+    /// Handles a press on a pinned row. Returns whether there was one.
+    fn press_pinned(
+        &self,
+        state: &mut TreeState,
+        pinned: &[Pinned],
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let Some(position) = cursor.position() else {
+            return false;
+        };
+        let Some(row) = pinned
+            .iter()
+            .rev()
+            .find(|row| row.bounds(bounds).contains(position))
+        else {
+            return false;
+        };
+
+        let indent_x = bounds.x + self.padding.left + row.depth as f32 * self.indent;
+
+        if (indent_x..indent_x + ARROW_W).contains(&position.x) {
+            self.set_expanded(state, row.id, false, shell);
+        } else {
+            state.selected.clear();
+            state.selected.insert(row.id);
+            state.selection_anchor = Some(row.id);
+            state.focused = Some(row.id);
+            state.focus_visible = false;
+            self.publish_selection(state, shell);
+            shell.request_redraw();
+        }
+
+        shell.capture_event();
+        true
+    }
+
+    /// Expands or collapses a branch the way its chevron does.
+    fn set_expanded(
+        &self,
+        state: &mut TreeState,
+        id: usize,
+        expand: bool,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let ext_id = self.int_to_ext.get(id).copied().unwrap_or(NO_EXTERNAL_ID);
+
+        if let Some(duration) = self.animation_duration() {
+            if ext_id != NO_EXTERNAL_ID {
+                Self::start_branch_animation(state, ext_id, expand, self.motion.easing, duration);
+            }
+        } else if expand {
+            state.expanded.insert(id);
+            if ext_id != NO_EXTERNAL_ID {
+                state.expanded_ext_ids.insert(ext_id);
+            }
+        } else {
+            state.expanded.remove(&id);
+            if ext_id != NO_EXTERNAL_ID {
+                state.expanded_ext_ids.remove(&ext_id);
+            }
+        }
+
+        if ext_id != NO_EXTERNAL_ID
+            && let Some(on_toggle) = &self.on_toggle
+        {
+            shell.publish(on_toggle(ext_id, expand));
+        }
+
+        shell.invalidate_layout();
+        shell.request_redraw();
+    }
+
+    /// Reports the selection through `on_select`, by external id.
+    fn publish_selection(&self, state: &TreeState, shell: &mut Shell<'_, Message>) {
+        if let Some(on_select) = &self.on_select {
+            shell.publish(on_select(
+                state
+                    .selected
+                    .iter()
+                    .map(|&internal| self.preferred_id(internal))
+                    .collect(),
+            ));
+        }
+    }
+
+    /// The row type-ahead lands on after `typed`, if any.
+    ///
+    /// Keys typed within [`TYPE_AHEAD_RESET`] of each other build one search
+    /// that starts at the focused row. Repeating a single letter instead
+    /// steps through the rows that start with it.
+    fn type_ahead(
+        &self,
+        state: &mut TreeState,
+        typed: &str,
+        visible: &[usize],
+        focused: Option<usize>,
+        now: Instant,
+    ) -> Option<usize> {
+        if state
+            .type_ahead_at
+            .is_none_or(|at| now.saturating_duration_since(at) > TYPE_AHEAD_RESET)
+        {
+            state.type_ahead.clear();
+        }
+        state.type_ahead_at = Some(now);
+        state.type_ahead.push_str(&typed.to_lowercase());
+
+        let mut chars = state.type_ahead.chars();
+        let first = chars.next()?;
+        let repeating = chars.all(|c| c == first);
+
+        let (needle, start) = if repeating {
+            (first.to_string(), focused.map_or(0, |p| p + 1))
+        } else {
+            (state.type_ahead.clone(), focused.unwrap_or(0))
+        };
+
+        (0..visible.len())
+            .map(|k| visible[(start + k) % visible.len()])
+            .find(|&id| {
+                self.branches
+                    .iter()
+                    .find(|branch| branch.id == id)
+                    .and_then(|branch| branch.label.as_deref())
+                    .is_some_and(|label| label.to_lowercase().starts_with(&needle))
+            })
     }
 
     // Helper to get ordered indices from saved state
@@ -772,7 +1253,7 @@ where
 }
 
 impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for TreeHandle<'a, Message, Theme, Renderer>
+    for Tree<'a, Message, Theme, Renderer>
 where
     Message: Clone,
     Theme: Catalog,
@@ -833,6 +1314,10 @@ where
                 hovered_handle: None,
                 hover_fades: HashMap::new(),
                 focus_visible: false,
+                active: false,
+                type_ahead: String::new(),
+                type_ahead_at: None,
+                pinned_hover: None,
                 drag_pending: None,
                 drag_active: None,
                 selection_rect: None,
@@ -917,12 +1402,12 @@ where
                             .expanded_ext_ids
                             .contains(&parent_ext_id);
                         if !already_expanded {
-                            if let Some(duration) = self.animation_duration {
+                            if let Some(duration) = self.animation_duration() {
                                 Self::start_branch_animation(
                                     &mut combined_state.tree_state,
                                     parent_ext_id,
                                     true,
-                                    self.easing,
+                                    self.motion.easing,
                                     duration,
                                 );
                             } else {
@@ -978,7 +1463,7 @@ where
         combined_state.tree_state.branch_widths = vec![0.0; branch_count];
 
         // Layout passes
-        let mut y = self.padding_y;
+        let mut y = self.padding.top;
 
         let mut width_fill_factors = vec![0u16; branch_count];
         let mut row_fill_factors = vec![0u16; branch_count];
@@ -1018,9 +1503,9 @@ where
             }
 
             // Non-fluid: lay out immediately with the full remaining content width
-            let indent_x = self.padding_x + (effective_depth as f32 * self.indent);
+            let indent_x = self.padding.left + (effective_depth as f32 * self.indent);
             let content_x = indent_x + ARROW_W + CONTENT_GAP;
-            let avail_w = (available.width - content_x - self.padding_x).max(0.0);
+            let avail_w = (available.width - content_x - self.padding.right).max(0.0);
 
             let content_limits = layout::Limits::new(
                 Size::ZERO,
@@ -1071,7 +1556,7 @@ where
 
         let available_fluid_height = (available.height
             - total_nonfluid_height
-            - self.padding_y * 2.0
+            - self.padding.y()
             - self.spacing
                 * combined_state
                     .tree_state
@@ -1107,9 +1592,9 @@ where
             let w_factor = size_hint.width.fill_factor();
             let is_width_fluid = w_factor != 0 || size_hint.width.is_fill();
 
-            let indent_x = self.padding_x + (effective_depth as f32 * self.indent);
+            let indent_x = self.padding.left + (effective_depth as f32 * self.indent);
             let content_x = indent_x + ARROW_W + CONTENT_GAP;
-            let avail_w = (available.width - content_x - self.padding_x).max(0.0);
+            let avail_w = (available.width - content_x - self.padding.right).max(0.0);
 
             let max_h = if row_fill_factors[i] == 0 {
                 if size_hint.height.is_fill() {
@@ -1188,7 +1673,7 @@ where
         }
 
         // THIRD PASS — position each visible branch
-        y = self.padding_y;
+        y = self.padding.top;
 
         let drop_indicator_space = if combined_state.tree_state.drag_active.is_some() {
             self.drop_indicator_space()
@@ -1250,7 +1735,7 @@ where
 
             let (_, _, effective_depth) = self.get_branch_info(i, &combined_state.tree_state);
 
-            let indent_x = self.padding_x + (effective_depth as f32 * self.indent);
+            let indent_x = self.padding.left + (effective_depth as f32 * self.indent);
             let content_x = indent_x + ARROW_W + CONTENT_GAP;
 
             cells[i].x = content_x;
@@ -1301,8 +1786,8 @@ where
             self.width,
             self.height,
             Size::new(
-                max_content_width + self.padding_x,
-                (y - self.spacing + self.padding_y).max(0.0),
+                max_content_width + self.padding.right,
+                (y - self.spacing + self.padding.bottom).max(0.0),
             ),
         );
 
@@ -1348,6 +1833,21 @@ where
         let ordered_indices = self.get_ordered_indices(&combined_state.tree_state);
         let child_layout_index = self.get_child_content_index();
 
+        let bounds = layout.bounds();
+        let pinned =
+            self.pinned_rows(&combined_state.tree_state, &ordered_indices, bounds, viewport);
+        let over_pinned = cursor
+            .position()
+            .is_some_and(|position| pinned.iter().any(|row| row.bounds(bounds).contains(position)));
+
+        // A pinned row covers the rows under it, so they must not answer the
+        // pointer either.
+        let child_cursor = if over_pinned {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+
         // Update all visible children
         for &i in &ordered_indices {
             if i >= self.branches.len()
@@ -1371,15 +1871,43 @@ where
                 child_state,
                 event,
                 child_layout,
-                cursor,
+                child_cursor,
                 renderer,
                 shell,
                 viewport,
             );
         }
 
+        if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event {
+            combined_state.tree_state.active = cursor.is_over(bounds);
+        }
+
+        if self.sticky_parents
+            && let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
+        {
+            let hover = pinned
+                .iter()
+                .rev()
+                .find(|row| cursor.is_over(row.bounds(bounds)))
+                .map(|row| row.id);
+
+            if hover != combined_state.tree_state.pinned_hover {
+                combined_state.tree_state.pinned_hover = hover;
+                shell.request_redraw();
+            }
+        }
+
         // Handle tree-specific events
         match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if self.press_pinned(
+                    &mut combined_state.tree_state,
+                    &pinned,
+                    bounds,
+                    cursor,
+                    shell,
+                ) => {}
+
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 combined_state.tree_state.current_modifiers = *modifiers;
             }
@@ -1412,7 +1940,7 @@ where
                         shell.request_redraw();
                     }
 
-                    let mut y = bounds.y + self.padding_y;
+                    let mut y = bounds.y + self.padding.top;
 
                     for &i in &ordered_indices {
                         if i >= self.branches.len()
@@ -1433,7 +1961,7 @@ where
                         }
 
                         let indent_x =
-                            bounds.x + self.padding_x + (effective_depth as f32 * self.indent);
+                            bounds.x + self.padding.left + (effective_depth as f32 * self.indent);
                         let branch_height = combined_state.tree_state.branch_heights[i];
                         let branch_bounds = Rectangle {
                             x: bounds.x,
@@ -1460,13 +1988,13 @@ where
                                 let is_expanded =
                                     combined_state.tree_state.expanded.contains(&branch.id);
 
-                                if let Some(duration) = self.animation_duration {
+                                if let Some(duration) = self.animation_duration() {
                                     if ext_id != NO_EXTERNAL_ID {
                                         Self::start_branch_animation(
                                             &mut combined_state.tree_state,
                                             ext_id,
                                             !is_expanded,
-                                            self.easing,
+                                            self.motion.easing,
                                             duration,
                                         );
                                     }
@@ -1640,7 +2168,7 @@ where
                             selection_rect.initial_selection.clone();
 
                         // Add branches that intersect with selection rectangle
-                        let mut y = bounds.y + self.padding_y;
+                        let mut y = bounds.y + self.padding.top;
                         for &i in &ordered_indices {
                             if i >= self.branches.len()
                                 || i >= combined_state.tree_state.visible_branches.len()
@@ -1699,7 +2227,7 @@ where
                     } else if combined_state.tree_state.drag_active.is_none() {
                         // Handle hover states
                         let bounds = layout.bounds();
-                        let mut y = bounds.y + self.padding_y;
+                        let mut y = bounds.y + self.padding.top;
                         let mut new_hovered = None;
                         let mut new_hovered_handle = None;
 
@@ -1726,7 +2254,7 @@ where
                                 let (_, _, effective_depth) =
                                     self.get_branch_info(i, &combined_state.tree_state);
                                 let indent_x = bounds.x
-                                    + self.padding_x
+                                    + self.padding.left
                                     + (effective_depth as f32 * self.indent);
                                 let handle_x = indent_x + ARROW_W;
                                 let handle_bounds = Rectangle {
@@ -1756,21 +2284,23 @@ where
                 }
             }
 
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) if combined_state.tree_state.selection_rect.is_some() => {
+                // Escape puts a rubber-band selection back the way it was.
+                if let Some(rect) = combined_state.tree_state.selection_rect.take() {
+                    combined_state.tree_state.selected = rect.initial_selection;
+                    self.publish_selection(&combined_state.tree_state, shell);
+                }
+                shell.capture_event();
+                shell.request_redraw();
+            }
+
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if combined_state.tree_state.active && !shell.is_event_captured() =>
+            {
                 if let Some(focused) = combined_state.tree_state.focused {
-                    if matches!(
-                        key,
-                        keyboard::Key::Named(
-                            keyboard::key::Named::ArrowUp
-                                | keyboard::key::Named::ArrowDown
-                                | keyboard::key::Named::ArrowLeft
-                                | keyboard::key::Named::ArrowRight
-                        )
-                    ) && !combined_state.tree_state.focus_visible
-                    {
-                        combined_state.tree_state.focus_visible = true;
-                        shell.request_redraw();
-                    }
                     let visible_ordered: Vec<usize> = ordered_indices
                         .iter()
                         .filter(|&&i| {
@@ -1780,99 +2310,110 @@ where
                         .map(|&i| self.branches[i].id)
                         .collect();
 
-                    match key {
-                        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-                            if let Some(current_pos) =
-                                visible_ordered.iter().position(|&id| id == focused)
-                                && current_pos > 0
-                            {
-                                combined_state.tree_state.focused =
-                                    Some(visible_ordered[current_pos - 1]);
-                                shell.invalidate_widgets();
-                                shell.request_redraw();
-                            }
+                    let position = visible_ordered.iter().position(|&id| id == focused);
+                    let last = visible_ordered.len().saturating_sub(1);
+                    let page = ((viewport.height / (self.line_height + self.spacing)).floor()
+                        as usize)
+                        .saturating_sub(1)
+                        .max(1);
+                    let branch = self.branches.iter().find(|b| b.id == focused);
+                    let has_children = branch.is_some_and(|b| b.has_children);
+                    let is_expanded = combined_state.tree_state.expanded.contains(&focused);
+                    let parent_of = |state: &TreeState, id: usize| {
+                        self.branches
+                            .iter()
+                            .position(|b| b.id == id)
+                            .and_then(|index| self.get_branch_info(index, state).1)
+                    };
+
+                    // Where the keyboard focus goes, for the keys that move it.
+                    let target = match key {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => position
+                            .and_then(|p| p.checked_sub(1))
+                            .map(|p| visible_ordered[p]),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => position
+                            .filter(|&p| p < last)
+                            .map(|p| visible_ordered[p + 1]),
+                        keyboard::Key::Named(keyboard::key::Named::Home) => {
+                            visible_ordered.first().copied()
                         }
-                        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-                            if let Some(current_pos) =
-                                visible_ordered.iter().position(|&id| id == focused)
-                                && current_pos < visible_ordered.len() - 1
-                            {
-                                combined_state.tree_state.focused =
-                                    Some(visible_ordered[current_pos + 1]);
-                                shell.invalidate_widgets();
-                                shell.request_redraw();
-                            }
+                        keyboard::Key::Named(keyboard::key::Named::End) => {
+                            visible_ordered.last().copied()
                         }
+                        keyboard::Key::Named(keyboard::key::Named::PageUp) => {
+                            position.map(|p| visible_ordered[p.saturating_sub(page)])
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::PageDown) => {
+                            position.map(|p| visible_ordered[(p + page).min(last)])
+                        }
+                        // Left closes an open branch, or else goes up to the
+                        // parent; right opens a closed one, or else goes down
+                        // into its first child.
                         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
-                            if let Some(branch) = self.branches.iter().find(|b| b.id == focused)
-                                && branch.has_children
-                                && combined_state.tree_state.expanded.contains(&focused)
-                            {
-                                let ext_id = self
-                                    .int_to_ext
-                                    .get(focused)
-                                    .copied()
-                                    .unwrap_or(NO_EXTERNAL_ID);
-                                if let Some(duration) = self.animation_duration {
-                                    if ext_id != NO_EXTERNAL_ID {
-                                        Self::start_branch_animation(
-                                            &mut combined_state.tree_state,
-                                            ext_id,
-                                            false,
-                                            self.easing,
-                                            duration,
-                                        );
-                                    }
-                                } else {
-                                    combined_state.tree_state.expanded.remove(&focused);
-                                    if ext_id != NO_EXTERNAL_ID {
-                                        combined_state.tree_state.expanded_ext_ids.remove(&ext_id);
-                                    }
-                                }
-                                if ext_id != NO_EXTERNAL_ID {
-                                    if let Some(on_toggle) = &self.on_toggle {
-                                        shell.publish(on_toggle(ext_id, false));
-                                    }
-                                }
-                                shell.invalidate_layout();
-                                shell.request_redraw();
+                            if has_children && is_expanded {
+                                None
+                            } else {
+                                parent_of(&combined_state.tree_state, focused)
+                                    .filter(|p| visible_ordered.contains(p))
                             }
                         }
                         keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
-                            if let Some(branch) = self.branches.iter().find(|b| b.id == focused)
-                                && branch.has_children
-                                && !combined_state.tree_state.expanded.contains(&focused)
-                            {
-                                let ext_id = self
-                                    .int_to_ext
-                                    .get(focused)
+                            if has_children && is_expanded {
+                                position
+                                    .and_then(|p| visible_ordered.get(p + 1))
                                     .copied()
-                                    .unwrap_or(NO_EXTERNAL_ID);
-                                if let Some(duration) = self.animation_duration {
-                                    if ext_id != NO_EXTERNAL_ID {
-                                        Self::start_branch_animation(
-                                            &mut combined_state.tree_state,
-                                            ext_id,
-                                            true,
-                                            self.easing,
-                                            duration,
-                                        );
-                                    }
-                                } else {
-                                    combined_state.tree_state.expanded.insert(focused);
-                                    if ext_id != NO_EXTERNAL_ID {
-                                        combined_state.tree_state.expanded_ext_ids.insert(ext_id);
-                                    }
-                                }
-                                if ext_id != NO_EXTERNAL_ID {
-                                    if let Some(on_toggle) = &self.on_toggle {
-                                        shell.publish(on_toggle(ext_id, true));
-                                    }
-                                }
-                                shell.invalidate_layout();
-                                shell.request_redraw();
+                                    .filter(|&next| {
+                                        parent_of(&combined_state.tree_state, next)
+                                            == Some(focused)
+                                    })
+                            } else {
+                                None
                             }
                         }
+                        keyboard::Key::Character(typed)
+                            if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+                        {
+                            self.type_ahead(
+                                &mut combined_state.tree_state,
+                                typed.as_str(),
+                                &visible_ordered,
+                                position,
+                                Instant::now(),
+                            )
+                        }
+                        _ => None,
+                    };
+
+                    let toggle = match key {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft)
+                            if has_children && is_expanded =>
+                        {
+                            Some(false)
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowRight)
+                            if has_children && !is_expanded =>
+                        {
+                            Some(true)
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(expand) = toggle {
+                        self.set_expanded(&mut combined_state.tree_state, focused, expand, shell);
+                    }
+
+                    if let Some(target) = target {
+                        combined_state.tree_state.focused = Some(target);
+                        shell.invalidate_widgets();
+                    }
+
+                    if target.is_some() || toggle.is_some() {
+                        combined_state.tree_state.focus_visible = true;
+                        shell.capture_event();
+                        shell.request_redraw();
+                    }
+
+                    match key {
                         keyboard::Key::Named(
                             keyboard::key::Named::Space | keyboard::key::Named::Enter,
                         ) => {
@@ -2055,13 +2596,13 @@ where
         let row_radius = Radius::from(tree_style.row_radius);
 
         renderer.with_layer(*viewport, |renderer| {
-            let mut y = bounds.y + self.padding_y;
+            let mut y = bounds.y + self.padding.top;
 
             // Simulation pass: mirror the main draw loop's y-advancement exactly so that
             // connecting lines stay in sync with rows even while drop-preview ghost rows
             // are being inserted (Before / After / Into).
             {
-                let mut sim_y = bounds.y + self.padding_y;
+                let mut sim_y = bounds.y + self.padding.top;
                 let mut sim_pending_into = false;
                 let mut sim_clip_subtrees: HashMap<usize, (f32, f32)> = HashMap::new();
                 // Maps animating parent id -> the y at which its clip region ends
@@ -2208,7 +2749,7 @@ where
                     };
 
                     let line_x = bounds.x
-                        + self.padding_x
+                        + self.padding.left
                         + (parent_depth as f32 * self.indent)
                         + ARROW_W * 0.5
                         + self.line_x_offset;
@@ -2260,7 +2801,7 @@ where
             // than "child of this" without a second kind of indicator.
             let draw_drop_preview =
                 |renderer: &mut Renderer, y: f32, depth: u16, width: f32, deny: bool| {
-                    let preview_indent = bounds.x + self.padding_x + (depth as f32 * self.indent);
+                    let preview_indent = bounds.x + self.padding.left + (depth as f32 * self.indent);
                     let indicator_color = if deny {
                         tree_style.deny_drop_indicator_color
                     } else {
@@ -2294,7 +2835,7 @@ where
                         let marker_x = if depth > 0 {
                             preview_indent - self.indent + ARROW_W * 0.5 + self.line_x_offset
                         } else {
-                            bounds.x + self.padding_x + ARROW_W * 0.5 + self.line_x_offset
+                            bounds.x + self.padding.left + ARROW_W * 0.5 + self.line_x_offset
                         };
                         renderer.fill_quad(
                             renderer::Quad {
@@ -2324,7 +2865,7 @@ where
                             bounds: Rectangle {
                                 x: line_start,
                                 y: line_y,
-                                width: (width + bounds.x - line_start - self.padding_x).max(0.0),
+                                width: (width + bounds.x - line_start - self.padding.right).max(0.0),
                                 height: DROP_LINE_THICKNESS,
                             },
                             border: Border::default(),
@@ -2421,7 +2962,7 @@ where
                     pending_into_adjustment = false;
                 }
 
-                let indent_x = bounds.x + self.padding_x + (effective_depth as f32 * self.indent);
+                let indent_x = bounds.x + self.padding.left + (effective_depth as f32 * self.indent);
                 let branch_height = state.branch_heights[i];
                 let branch_y = y;
 
@@ -2546,7 +3087,7 @@ where
 
                     // Draw the keyboard focus ring. Hover has its own fill, and
                     // after a click the selection already marks the row.
-                    if state.focus_visible && state.focused == Some(id) {
+                    if state.focus_visible && state.active && state.focused == Some(id) {
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: row(branch_y, branch_height),
@@ -2757,6 +3298,148 @@ where
             // Apply remaining reductions
             for (_, (_, reduction)) in &active_clip_subtrees {
                 y -= reduction;
+            }
+
+            // Draw the pinned parent rows over everything scrolled under them.
+            let pinned = self.pinned_rows(state, &ordered_indices, bounds, viewport);
+
+            if let Some(bottom) = pinned.iter().map(|row| row.y + row.height).reduce(f32::max) {
+                let top = viewport.y.max(bounds.y);
+                let area = Rectangle {
+                    x: bounds.x,
+                    y: top,
+                    width: bounds.width,
+                    height: (bottom - top).max(0.0),
+                };
+
+                renderer.with_layer(area, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: area,
+                            ..Default::default()
+                        },
+                        tree_style.sticky_background,
+                    );
+
+                    for pinned_row in &pinned {
+                        renderer.with_layer(pinned_row.bounds(bounds), |renderer| {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: pinned_row.bounds(bounds),
+                                ..Default::default()
+                            },
+                            tree_style.sticky_background,
+                        );
+
+                        let shape = renderer::Quad {
+                            bounds: row(pinned_row.y, pinned_row.height),
+                            border: Border {
+                                radius: row_radius,
+                                ..Border::default()
+                            },
+                            ..Default::default()
+                        };
+
+                        if state.selected.contains(&pinned_row.id) {
+                            renderer.fill_quad(shape, tree_style.selection_background);
+                        }
+
+                        if cursor.is_over(pinned_row.bounds(bounds)) {
+                            renderer.fill_quad(shape, tree_style.hover_background);
+                        }
+
+                        let indent_x = bounds.x
+                            + self.padding.left
+                            + (pinned_row.depth as f32 * self.indent);
+
+                        if let Some(icon) = &self.collapse_icon {
+                            let icon_index = if self.expand_icon.is_some() { 1 } else { 0 };
+                            let icon_h = state.icon_layout_height.unwrap_or(16.0);
+                            let mut icon_bounds =
+                                Rectangle::with_size(Size::new(ARROW_W, icon_h));
+                            align(
+                                &mut icon_bounds,
+                                iced::Alignment::Center,
+                                iced::Alignment::Center,
+                                Size::new(ARROW_W, pinned_row.height),
+                            );
+                            let icon_layout = Layout::new(icon_bounds.size()).move_to(
+                                icon_bounds.position() + Vector::new(indent_x, pinned_row.y),
+                            );
+
+                            icon.draw(
+                                &tree.children[icon_index],
+                                renderer,
+                                theme,
+                                style,
+                                icon_layout,
+                                cursor,
+                                viewport,
+                            );
+                        } else if self.expand_icon.is_none() {
+                            renderer.fill_text(
+                                iced::advanced::Text {
+                                    content: lucide::Icon::ChevronDown.character().to_string(),
+                                    bounds: Size::new(ARROW_W, pinned_row.height),
+                                    size: Pixels(ARROW_W),
+                                    font: lucide::FONT,
+                                    align_x: Alignment::Center,
+                                    align_y: iced::alignment::Vertical::Center,
+                                    line_height: iced::advanced::text::LineHeight::default(),
+                                    shaping: iced::advanced::text::Shaping::Basic,
+                                    wrapping: iced::advanced::text::Wrapping::default(),
+                                    ellipsis: iced::advanced::text::Ellipsis::None,
+                                    hint_factor: None,
+                                },
+                                Point::new(
+                                    indent_x + ARROW_X_PAD,
+                                    pinned_row.y + pinned_row.height / 2.0,
+                                ),
+                                tree_style.arrow_color,
+                                *viewport,
+                            );
+                        }
+
+                        // The row's own content, moved from where it really is.
+                        let shift = Vector::new(0.0, pinned_row.y - pinned_row.row_y);
+                        let content = pinned_row.index + child_layout_index;
+                        let child_layout = nth_layout(layout, &tree.children, content);
+                        let shifted_viewport =
+                            Rectangle::new(viewport.position() - shift, viewport.size());
+
+                        renderer.with_translation(shift, |renderer| {
+                            self.branch_content[pinned_row.index].draw(
+                                &tree.children[content],
+                                renderer,
+                                theme,
+                                style,
+                                child_layout,
+                                cursor - shift,
+                                &shifted_viewport,
+                            );
+                        });
+                        });
+                    }
+
+                    // A hairline where the pinned rows end, over the rows'
+                    // own layers.
+                    let hairline = Rectangle {
+                        x: bounds.x,
+                        y: bottom - 1.0,
+                        width: bounds.width,
+                        height: 1.0,
+                    };
+
+                    renderer.with_layer(hairline, |renderer| {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: hairline,
+                                ..Default::default()
+                            },
+                            tree_style.line_color,
+                        );
+                    });
+                });
             }
 
             // Draw selection rectangle if active
@@ -2981,7 +3664,7 @@ where
     Theme: Catalog,
     Renderer: iced::advanced::text::Renderer,
 {
-    tree_handle: &'a mut TreeHandle<'b, Message, Theme, Renderer>,
+    tree_handle: &'a mut Tree<'b, Message, Theme, Renderer>,
     state: &'a mut widget::Tree,
     /// Where the dragged rows float, set by [`DragOverlay::place`].
     bounds: Layout,
@@ -3043,7 +3726,7 @@ where
                         + ARROW_W
                         + CONTENT_GAP
                         + combined_state.tree_state.branch_widths[i]
-                        + self.tree_handle.padding_x;
+                        + self.tree_handle.padding.left;
                     max_width = max_width.max(content_width);
 
                     total_height += combined_state.tree_state.branch_heights[i].max(self.tree_handle.line_height);
@@ -3134,7 +3817,7 @@ where
                         let mut new_drop_position = drag.drop_position.clone();
 
                         let mut branch_positions = Vec::new();
-                        let mut y = tree_bounds.y + self.tree_handle.padding_y;
+                        let mut y = tree_bounds.y + self.tree_handle.padding.top;
 
                         for (
                             id,
@@ -3298,6 +3981,22 @@ where
                 shell.request_redraw();
             }
 
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => {
+                // Escape drops nothing: the rows go back where they were.
+                let combined_state = self
+                    .state
+                    .state
+                    .downcast_mut::<CombinedState<Renderer::Paragraph>>();
+                combined_state.tree_state.drag_active = None;
+                combined_state.tree_state.drag_pending = None;
+                shell.capture_event();
+                shell.invalidate_layout();
+                shell.request_redraw();
+            }
+
             Event::Mouse(mouse::Event::CursorLeft) => {
                 let combined_state = self
                     .state
@@ -3413,7 +4112,7 @@ where
 
                 // Draw the content
                 let indent_x =
-                    self.tree_handle.padding_x + (effective_depth as f32 * self.tree_handle.indent);
+                    self.tree_handle.padding.left + (effective_depth as f32 * self.tree_handle.indent);
                 let content_x = indent_x + ARROW_W + CONTENT_GAP;
                 let translation = Vector::new(
                     (drag_bounds.x + content_x) - self.layout.bounds().x,
@@ -3701,7 +4400,7 @@ fn rectangles_intersect(a: &Rectangle, b: &Rectangle) -> bool {
 }
 
 impl<'a, Message, Theme, Renderer> iced::advanced::widget::Meta
-    for TreeHandle<'a, Message, Theme, Renderer>
+    for Tree<'a, Message, Theme, Renderer>
 where
     Message: Clone,
     Theme: Catalog,
@@ -3719,9 +4418,20 @@ pub struct Branch<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
     pub align_y: iced::Alignment,
     pub accepts_drops: bool,
     pub draggable: bool,
+    /// The text type-ahead matches; see [`Branch::label`].
+    pub label: Option<String>,
 }
 
 impl<'a, Message, Theme, Renderer> Branch<'a, Message, Theme, Renderer> {
+    /// Sets the text that type-ahead matches this row by.
+    ///
+    /// A row's content is any widget, so the tree cannot read its text; rows
+    /// without a label are skipped when the user types to jump.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
     /// Adds children to this branch
     pub fn with_children(mut self, children: Vec<Self>) -> Self {
         self.children = children;
@@ -3795,6 +4505,11 @@ pub struct Style {
     pub accept_drop_indicator_color: Color,
     /// Drop indicator color - Deny
     pub deny_drop_indicator_color: Color,
+    /// What pinned parent rows sit on; see [`Tree::sticky_parents`].
+    ///
+    /// Should match whatever the tree itself is drawn on, so the pinned rows
+    /// look like part of the list rather than a header over it.
+    pub sticky_background: Color,
 }
 
 impl Default for Style {
@@ -3812,6 +4527,7 @@ impl Default for Style {
             line_color: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
             accept_drop_indicator_color: Color::from_rgb(0.0, 0.8, 0.0),
             deny_drop_indicator_color: Color::from_rgb(1.0, 0.0, 0.0),
+            sticky_background: Color::WHITE,
         }
     }
 }
@@ -3842,11 +4558,121 @@ impl Catalog for iced::Theme {
                 line_color: palette.background.strong.color,
                 accept_drop_indicator_color: palette.primary.strong.color,
                 deny_drop_indicator_color: palette.danger.strong.color,
+                sticky_background: palette.background.base.color,
             }
         })
     }
 
     fn style(&self, class: &Self::Class<'_>) -> Style {
         class(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::text;
+
+    type TestTree = Tree<'static, (), iced::Theme, iced::Renderer>;
+
+    fn leaf(id: usize, name: &str) -> Branch<'static, (), iced::Theme, iced::Renderer> {
+        branch(text(name.to_owned())).with_id(id).label(name)
+    }
+
+    /// A parent of ten children, then a second parent of ten more.
+    fn two_groups() -> TestTree {
+        let group = |id: usize, name: &str| {
+            branch(text(name.to_owned()))
+                .with_id(id)
+                .with_children((1..=10).map(|k| leaf(id + k, &format!("{name} {k}"))).collect())
+        };
+
+        tree(vec![group(100, "A"), group(200, "B")])
+            .sticky_parents(true)
+            .padding(0)
+    }
+
+    /// Everything open and visible, every row 20 high.
+    fn open_state(tree: &TestTree) -> TreeState {
+        let count = tree.branches.len();
+
+        TreeState {
+            expanded: tree.branches.iter().filter(|b| b.has_children).map(|b| b.id).collect(),
+            branch_heights: vec![20.0; count],
+            visible_branches: vec![true; count],
+            ..TreeState::default()
+        }
+    }
+
+    fn pinned_at(tree: &TestTree, scroll: f32) -> Vec<(usize, f32)> {
+        let state = open_state(tree);
+        let ordered = tree.get_ordered_indices(&state);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 1000.0));
+        let viewport = Rectangle::new(Point::new(0.0, scroll), Size::new(200.0, 120.0));
+
+        tree.pinned_rows(&state, &ordered, bounds, &viewport)
+            .iter()
+            .map(|row| (tree.preferred_id(row.id), row.y))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_pinned_until_a_parent_scrolls_away() {
+        assert!(pinned_at(&two_groups(), 0.0).is_empty());
+    }
+
+    #[test]
+    fn the_parent_of_the_top_row_is_pinned_to_the_top() {
+        // Rows are 24 apart; at 60 the view starts inside A's children.
+        assert_eq!(pinned_at(&two_groups(), 60.0), [(100, 60.0)]);
+    }
+
+    #[test]
+    fn a_pinned_parent_is_pushed_up_by_the_end_of_its_subtree() {
+        // A's last child ends at 10 * 24 + 20 = 260, so at 250 the pinned A
+        // has been pushed up to end there too.
+        assert_eq!(pinned_at(&two_groups(), 250.0), [(100, 240.0)]);
+
+        // Past it, B takes over.
+        assert_eq!(pinned_at(&two_groups(), 300.0), [(200, 300.0)]);
+    }
+
+    #[test]
+    fn nothing_is_pinned_unless_asked() {
+        let tree = two_groups().sticky_parents(false);
+        assert!(pinned_at(&tree, 60.0).is_empty());
+    }
+
+    #[test]
+    fn type_ahead_searches_labels_from_the_focused_row() {
+        let tree: TestTree = tree(vec![
+            leaf(1, "Apples"),
+            leaf(2, "Carrots"),
+            leaf(3, "Citrus"),
+            leaf(4, "Cabbage"),
+        ]);
+        let mut state = TreeState::default();
+        let visible = [0, 1, 2, 3];
+        let now = Instant::now();
+        let ext = |found: Option<usize>| found.map(|id| tree.preferred_id(id));
+
+        // One letter steps to the next row starting with it, wrapping.
+        let found = tree.type_ahead(&mut state, "c", &visible, Some(1), now);
+        assert_eq!(ext(found), Some(3));
+
+        // More letters soon after narrow the same search.
+        let found = tree.type_ahead(&mut state, "a", &visible, Some(2), now);
+        assert_eq!(ext(found), Some(4));
+
+        // A pause starts over, and the same letter again keeps stepping.
+        let later = now + TYPE_AHEAD_RESET * 2;
+        let found = tree.type_ahead(&mut state, "c", &visible, Some(3), later);
+        assert_eq!(ext(found), Some(2));
+        let found = tree.type_ahead(&mut state, "c", &visible, Some(1), later);
+        assert_eq!(ext(found), Some(3));
+
+        // No match is no move.
+        let found = tree.type_ahead(&mut state, "z", &visible, Some(0), later);
+        assert_eq!(found, None);
     }
 }
