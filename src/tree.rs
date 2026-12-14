@@ -3,8 +3,7 @@ use iced::{
     Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Size, Vector,
     advanced::{
         Layout, Shell, Widget, layout, renderer,
-        text::Renderer as _,
-        widget::{self, tree::Tree},
+        widget,
     },
     animation::{Animation, Easing},
     border::Radius,
@@ -30,6 +29,8 @@ const HANDLE_HOVER_W: f32 = 24.0;
 const CONTENT_GAP: f32 = 14.0;
 const DRAG_THRESHOLD: f32 = 5.0; // Minimum distance to start drag
 const NO_EXTERNAL_ID: usize = usize::MAX;
+/// How long a row's hover fill takes to fade in or out.
+const HOVER_FADE: Duration = Duration::from_millis(120);
 
 /// Creates a new [`TreeHandle`] with the given root branches.
 pub fn tree_handle<'a, Message, Theme, Renderer>(
@@ -161,6 +162,18 @@ struct TreeState {
     reported_focus: Option<usize>,
     hovered: Option<usize>,
     hovered_handle: Option<usize>,
+    /// Hover fills fading in or out, keyed by internal branch id.
+    ///
+    /// The row under the cursor fades towards `true`; the one it left fades
+    /// back to `false` and is dropped once it gets there, so a quick sweep
+    /// down the tree leaves a short trail rather than a hard flicker.
+    hover_fades: HashMap<usize, Animation<bool>>,
+    /// Whether focus last moved by keyboard.
+    ///
+    /// The focus ring is a keyboard affordance: drawn after a click it only
+    /// doubles the selection, so pointer presses hide it and arrow keys bring
+    /// it back.
+    focus_visible: bool,
 
     // Drag state
     drag_pending: Option<DragPending>,
@@ -484,6 +497,16 @@ where
     }
 
     /// Sets the class of the [`Tree`].
+    /// Sets the style of the [`TreeHandle`].
+    pub fn style(mut self, style: impl Fn(&Theme) -> Style + 'a) -> Self
+    where
+        Theme::Class<'a>: From<StyleFn<'a, Theme>>,
+    {
+        self.class = (Box::new(style) as StyleFn<'a, Theme>).into();
+        self
+    }
+
+    /// Sets the style class of the [`TreeHandle`].
     pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
         self.class = class.into();
         self
@@ -808,6 +831,8 @@ where
                 reported_focus: None,
                 hovered: None,
                 hovered_handle: None,
+                hover_fades: HashMap::new(),
+                focus_visible: false,
                 drag_pending: None,
                 drag_active: None,
                 selection_rect: None,
@@ -1359,9 +1384,21 @@ where
                 combined_state.tree_state.current_modifiers = *modifiers;
             }
 
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if combined_state.tree_state.hovered.is_some() {
+                    set_hovered(&mut combined_state.tree_state, None);
+                    combined_state.tree_state.hovered_handle = None;
+                    shell.request_redraw();
+                }
+            }
+
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(position) = cursor.position() {
                     let bounds = layout.bounds();
+
+                    if cursor.is_over(bounds) {
+                        combined_state.tree_state.focus_visible = false;
+                    }
 
                     // Check if Ctrl is held for selection rectangle
                     if combined_state.tree_state.current_modifiers.control()
@@ -1711,7 +1748,7 @@ where
                         if new_hovered != combined_state.tree_state.hovered
                             || new_hovered_handle != combined_state.tree_state.hovered_handle
                         {
-                            combined_state.tree_state.hovered = new_hovered;
+                            set_hovered(&mut combined_state.tree_state, new_hovered);
                             combined_state.tree_state.hovered_handle = new_hovered_handle;
                             shell.request_redraw();
                         }
@@ -1721,6 +1758,19 @@ where
 
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 if let Some(focused) = combined_state.tree_state.focused {
+                    if matches!(
+                        key,
+                        keyboard::Key::Named(
+                            keyboard::key::Named::ArrowUp
+                                | keyboard::key::Named::ArrowDown
+                                | keyboard::key::Named::ArrowLeft
+                                | keyboard::key::Named::ArrowRight
+                        )
+                    ) && !combined_state.tree_state.focus_visible
+                    {
+                        combined_state.tree_state.focus_visible = true;
+                        shell.request_redraw();
+                    }
                     let visible_ordered: Vec<usize> = ordered_indices
                         .iter()
                         .filter(|&&i| {
@@ -1922,6 +1972,13 @@ where
                     shell.invalidate_layout();
                     shell.request_redraw();
                 }
+
+                // Hover fades only repaint; they never move anything.
+                let fades = &mut combined_state.tree_state.hover_fades;
+                fades.retain(|_, fade| fade.is_animating(now) || fade.value());
+                if fades.values().any(|fade| fade.is_animating(now)) {
+                    shell.request_redraw();
+                }
             }
             _ => {}
         }
@@ -1984,6 +2041,18 @@ where
                     .map(|&int_id| (int_id, anim.subtree_full_height))
             })
             .collect();
+
+        let now = Instant::now();
+
+        // Rows are drawn as rounded surfaces inset from the tree's edges, the
+        // way menu rows are, rather than as full-bleed stripes.
+        let row = |y: f32, height: f32| Rectangle {
+            x: bounds.x + tree_style.row_inset,
+            y,
+            width: (bounds.width - tree_style.row_inset * 2.0).max(0.0),
+            height,
+        };
+        let row_radius = Radius::from(tree_style.row_radius);
 
         renderer.with_layer(*viewport, |renderer| {
             let mut y = bounds.y + self.padding_y;
@@ -2172,7 +2241,7 @@ where
                                 border: Border::default(),
                                 ..Default::default()
                             },
-                            tree_style.line_color.scale_alpha(0.35),
+                            tree_style.line_color,
                         );
                     }
                 }
@@ -2418,16 +2487,36 @@ where
                     if state.selected.contains(&id) {
                         renderer.fill_quad(
                             renderer::Quad {
-                                bounds: Rectangle {
-                                    x: bounds.x,
-                                    y: branch_y,
-                                    width: bounds.width,
-                                    height: branch_height,
+                                bounds: row(branch_y, branch_height),
+                                border: Border {
+                                    radius: row_radius,
+                                    ..Border::default()
                                 },
-                                border: Border::default(),
                                 ..Default::default()
                             },
                             tree_style.selection_background,
+                        );
+                    }
+
+                    // Draw the hover state layer, on top of any selection so a
+                    // selected row still answers the pointer.
+                    let hover = state
+                        .hover_fades
+                        .get(&id)
+                        .map_or(0.0, |fade| fade.interpolate(0.0, 1.0, now));
+                    if hover > 0.0 && state.drag_active.is_none() {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: row(branch_y, branch_height),
+                                border: Border {
+                                    radius: row_radius,
+                                    ..Border::default()
+                                },
+                                ..Default::default()
+                            },
+                            tree_style
+                                .hover_background
+                                .scale_alpha(hover.clamp(0.0, 1.0)),
                         );
                     }
 
@@ -2443,16 +2532,11 @@ where
                         };
                         renderer.fill_quad(
                             renderer::Quad {
-                                bounds: Rectangle {
-                                    x: bounds.x,
-                                    y: branch_y,
-                                    width: bounds.width,
-                                    height: branch_height,
-                                },
+                                bounds: row(branch_y, branch_height),
                                 border: Border {
                                     color: indicator_color,
                                     width: 2.0,
-                                    radius: Radius::from(4.0),
+                                    radius: row_radius,
                                 },
                                 ..Default::default()
                             },
@@ -2460,20 +2544,16 @@ where
                         );
                     }
 
-                    // Draw hover/focus border
-                    if state.focused == Some(id) || state.hovered == Some(id) {
+                    // Draw the keyboard focus ring. Hover has its own fill, and
+                    // after a click the selection already marks the row.
+                    if state.focus_visible && state.focused == Some(id) {
                         renderer.fill_quad(
                             renderer::Quad {
-                                bounds: Rectangle {
-                                    x: bounds.x,
-                                    y: branch_y,
-                                    width: bounds.width,
-                                    height: branch_height,
-                                },
+                                bounds: row(branch_y, branch_height),
                                 border: Border {
                                     color: tree_style.focus_border,
-                                    width: 1.0,
-                                    radius: Radius::from(2.0),
+                                    width: 2.0,
+                                    radius: row_radius,
                                 },
                                 ..Default::default()
                             },
@@ -2487,33 +2567,44 @@ where
                             // The same Lucide chevrons `crate::menu` and
                             // `crate::collapsible` draw. Requires the
                             // application to register `lucide::FONT_BYTES`.
-                            let arrow = if state.expanded.contains(&id) {
-                                lucide::Icon::ChevronDown
-                            } else {
-                                lucide::Icon::ChevronRight
-                            };
-
-                            renderer.fill_text(
-                                iced::advanced::Text {
-                                    content: arrow.character().to_string(),
-                                    bounds: Size::new(ARROW_W, branch_height),
-                                    size: Pixels(ARROW_W),
-                                    font: lucide::FONT,
-                                    align_x: Alignment::Center,
-                                    align_y: iced::alignment::Vertical::Center,
-                                    line_height: iced::advanced::text::LineHeight::default(),
-                                    shaping: iced::advanced::text::Shaping::Basic,
-                                    wrapping: iced::advanced::text::Wrapping::default(),
-                                    ellipsis: iced::advanced::text::Ellipsis::None,
-                                    hint_factor: None,
-                                },
-                                Point::new(
-                                    indent_x + ARROW_X_PAD,
-                                    branch_y + (branch_height / 2.0),
-                                ),
-                                tree_style.arrow_color,
-                                *viewport,
+                            //
+                            // iced cannot rotate a glyph, so the chevron turns
+                            // by crossfading right into down, in step with the
+                            // animation that opens or closes the branch.
+                            let open = anim_parents.get(&id).copied().unwrap_or(
+                                if state.expanded.contains(&id) { 1.0 } else { 0.0 },
                             );
+
+                            for (arrow, alpha) in [
+                                (lucide::Icon::ChevronRight, 1.0 - open),
+                                (lucide::Icon::ChevronDown, open),
+                            ] {
+                                if alpha <= 0.0 {
+                                    continue;
+                                }
+
+                                renderer.fill_text(
+                                    iced::advanced::Text {
+                                        content: arrow.character().to_string(),
+                                        bounds: Size::new(ARROW_W, branch_height),
+                                        size: Pixels(ARROW_W),
+                                        font: lucide::FONT,
+                                        align_x: Alignment::Center,
+                                        align_y: iced::alignment::Vertical::Center,
+                                        line_height: iced::advanced::text::LineHeight::default(),
+                                        shaping: iced::advanced::text::Shaping::Basic,
+                                        wrapping: iced::advanced::text::Wrapping::default(),
+                                        ellipsis: iced::advanced::text::Ellipsis::None,
+                                        hint_factor: None,
+                                    },
+                                    Point::new(
+                                        indent_x + ARROW_X_PAD,
+                                        branch_y + (branch_height / 2.0),
+                                    ),
+                                    tree_style.arrow_color.scale_alpha(alpha.clamp(0.0, 1.0)),
+                                    *viewport,
+                                );
+                            }
                         } else {
                             let (icon_element, icon_tree_index) = if state.expanded.contains(&id) {
                                 let idx = if self.expand_icon.is_some() { 1 } else { 0 };
@@ -2831,6 +2922,35 @@ where
 }
 
 /// Returns the [`Layout`] of the tree child at `index`.
+/// Moves the hover to `new`, fading the old row out and the new one in.
+fn set_hovered(state: &mut TreeState, new: Option<usize>) {
+    if state.hovered == new {
+        return;
+    }
+
+    let now = Instant::now();
+
+    if let Some(old) = state.hovered
+        && let Some(fade) = state.hover_fades.get_mut(&old)
+    {
+        fade.go_mut(false, now);
+    }
+
+    if let Some(new) = new {
+        state
+            .hover_fades
+            .entry(new)
+            .or_insert_with(|| {
+                Animation::new(false)
+                    .duration(HOVER_FADE)
+                    .easing(Easing::EaseOut)
+            })
+            .go_mut(true, now);
+    }
+
+    state.hovered = new;
+}
+
 fn nth_layout(layout: Layout, children: &[widget::Tree], index: usize) -> Layout {
     layout
         .iter(children)
@@ -3653,6 +3773,14 @@ pub struct Style {
     pub text: Color,
     /// Selection background color
     pub selection_background: Color,
+    /// The state layer drawn over a row under the cursor.
+    ///
+    /// Drawn over the selection too, so it should be translucent.
+    pub hover_background: Color,
+    /// Corner radius of the selection, hover and focus shapes.
+    pub row_radius: f32,
+    /// How far those shapes stay in from the tree's left and right edges.
+    pub row_inset: f32,
     /// Selection text color
     pub selection_text: Color,
     /// Selection border color
@@ -3673,12 +3801,15 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             text: Color::BLACK,
-            selection_background: Color::from_rgba(0.0, 0.0, 0.0, 0.05),
+            selection_background: Color::from_rgba(0.0, 0.0, 0.0, 0.08),
+            hover_background: Color::from_rgba(0.0, 0.0, 0.0, 0.05),
+            row_radius: 6.0,
+            row_inset: 4.0,
             selection_text: Color::BLACK,
             selection_border: Color::from_rgb(0.0, 0.5, 1.0),
             focus_border: Color::from_rgba(0.0, 0.5, 1.0, 0.5),
             arrow_color: Color::from_rgb(0.3, 0.3, 0.3),
-            line_color: Color::from_rgb(0.3, 0.3, 0.3),
+            line_color: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
             accept_drop_indicator_color: Color::from_rgb(0.0, 0.8, 0.0),
             deny_drop_indicator_color: Color::from_rgb(1.0, 0.0, 0.0),
         }
@@ -3697,12 +3828,18 @@ impl Catalog for iced::Theme {
 
             Style {
                 text: palette.background.base.text,
-                selection_background: Color::from_rgba(0.0, 0.0, 0.0, 0.1),
+                // Mixed from the theme's own background ramp, so selection
+                // reads on light and dark themes alike; a fixed translucent
+                // black vanished on dark ones.
+                selection_background: palette.background.strong.color,
+                hover_background: palette.background.base.text.scale_alpha(0.06),
+                row_radius: 6.0,
+                row_inset: 4.0,
                 selection_text: palette.background.base.text,
-                selection_border: palette.secondary.base.color,
-                focus_border: palette.secondary.base.color.scale_alpha(0.5),
-                arrow_color: palette.background.base.text,
-                line_color: palette.primary.weak.color,
+                selection_border: palette.primary.base.color,
+                focus_border: palette.primary.base.color,
+                arrow_color: palette.background.base.text.scale_alpha(0.7),
+                line_color: palette.background.strong.color,
                 accept_drop_indicator_color: palette.primary.strong.color,
                 deny_drop_indicator_color: palette.danger.strong.color,
             }

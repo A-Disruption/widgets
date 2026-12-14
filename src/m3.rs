@@ -319,7 +319,8 @@ pub mod layer {
 #[cfg(feature = "tree")]
 pub mod tree {
     use iced::Theme;
-    use material_theme::scheme_for;
+    use material_theme::tokens::{shape, state};
+    use material_theme::{scheme_for, with_alpha};
 
     use crate::tree::Style;
 
@@ -328,7 +329,9 @@ pub mod tree {
     /// M3 has no tree, so rows are treated as list items: a selected row is the
     /// `secondary_container` chip M3 uses for list selection, and takes no
     /// border of its own — `selection_border` matches its fill for that reason.
-    /// Keyboard focus uses `secondary`, the M3 focus-indicator role.
+    /// Keyboard focus uses `secondary`, the M3 focus-indicator role. Hover is
+    /// the 8% `on_surface` state layer, and rows are small-shape rounded and
+    /// inset, as M3 list items are inside a navigation surface.
     pub fn material(theme: &Theme) -> Style {
         let s = scheme_for(theme);
 
@@ -336,6 +339,9 @@ pub mod tree {
             text: s.on_surface,
 
             selection_background: s.secondary_container,
+            hover_background: with_alpha(s.on_surface, state::HOVER),
+            row_radius: shape::SMALL,
+            row_inset: 4.0,
             selection_text: s.on_secondary_container,
             selection_border: s.secondary_container,
             focus_border: s.secondary,
