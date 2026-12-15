@@ -63,7 +63,12 @@
 //! layer, the selection is a filled row, and the focus ring is drawn only for
 //! the keyboard. [`motion`](Tree::motion) animates rows opening and closing
 //! (off by default), and [`sticky_parents`](Tree::sticky_parents) pins the
-//! parents of the rows at the top of a scrolled view.
+//! parents of the rows at the top of a scrolled view. Guide lines fade in
+//! while the cursor is over the tree, as VS Code's do, and the one for the
+//! focused row's branch stays visible in [`Style::active_line_color`];
+//! [`lines`](Tree::lines) turns them off. A dragged row lifts off the tree as a rounded
+//! card with a shadow, with a second card peeking out behind it when several
+//! rows are moving.
 //!
 //! Colors and shapes come from [`Style`]: [`Tree::style`] takes a function of
 //! the theme, and `crate::m3::tree::material` is the Material 3 version.
@@ -127,7 +132,9 @@ const DROP_LINE_DOT_RADIUS: f32 = 4.0;
 
 /// The row height a tree uses until it is told otherwise.
 const DEFAULT_LINE_HEIGHT: f32 = 32.0;
-const ARROW_X_PAD: f32 = 4.0;
+/// The box the expand/collapse chevron sits in. Its centre, `ARROW_W / 2`
+/// past a row's indent, is where the chevron, a custom icon, the connector
+/// lines and the drop line's dot all line up.
 const ARROW_W: f32 = 16.0;
 const HANDLE_HOVER_W: f32 = 24.0;
 const CONTENT_GAP: f32 = 14.0;
@@ -135,6 +142,9 @@ const DRAG_THRESHOLD: f32 = 5.0; // Minimum distance to start drag
 const NO_EXTERNAL_ID: usize = usize::MAX;
 /// How long a row's hover fill takes to fade in or out.
 const HOVER_FADE: Duration = Duration::from_millis(120);
+/// How long the faint guide lines take to fade in or out as the cursor
+/// enters or leaves the tree.
+const GUIDE_FADE: Duration = Duration::from_millis(150);
 /// How long a pause in typing starts a new type-ahead search.
 const TYPE_AHEAD_RESET: Duration = Duration::from_millis(900);
 /// How much of the view pinned parent rows may cover, at most.
@@ -227,6 +237,7 @@ where
     expand_icon: Option<Element<'a, Message, Theme, Renderer>>,
     collapse_icon: Option<Element<'a, Message, Theme, Renderer>>,
     line_x_offset: f32,
+    lines: bool,
     class: Theme::Class<'a>,
     motion: Motion,
     on_toggle: Option<Box<dyn Fn(usize, bool) -> Message + 'a>>,
@@ -338,6 +349,9 @@ struct TreeState {
     /// back to `false` and is dropped once it gets there, so a quick sweep
     /// down the tree leaves a short trail rather than a hard flicker.
     hover_fades: HashMap<usize, Animation<bool>>,
+    /// The faint guide lines, shown while the cursor is over the tree. Made
+    /// on first use: `Animation` has no default.
+    guides: Option<Animation<bool>>,
     /// Whether focus last moved by keyboard.
     ///
     /// The focus ring is a keyboard affordance: drawn after a click it only
@@ -394,7 +408,6 @@ struct DragPending {
     start_position: Point,
     branch_ids: Vec<usize>,
     primary_branch_id: usize, // Actual dragged branch, for overlay rendering
-    branch_bounds: Rectangle,
     click_offset: Vector,
 }
 
@@ -402,7 +415,6 @@ struct DragPending {
 struct DragActive {
     dragged_nodes: Vec<usize>,
     primary_node: usize, // Actual dragged branch, for overlay rendering
-    drag_start_bounds: Rectangle,
     click_offset: Vector,
     current_position: Point,
     drop_target: Option<usize>,
@@ -538,6 +550,7 @@ where
             expand_icon: None,
             collapse_icon: None,
             line_x_offset: 0.0,
+            lines: true,
             class: Theme::default(),
             // Instant, but keeping the easing the deprecated `quick`, `slow`
             // and `duration` always used.
@@ -635,6 +648,16 @@ where
     /// Positive values shift the line right; negative shift it left.
     pub fn line_x_offset(mut self, offset: f32) -> Self {
         self.line_x_offset = offset;
+        self
+    }
+
+    /// Whether to draw the connector lines that run down from each open
+    /// parent to its last child. On by default.
+    ///
+    /// Without them, children are told from siblings by indent alone, so a
+    /// wider [`indent`](Self::indent) helps.
+    pub fn lines(mut self, lines: bool) -> Self {
+        self.lines = lines;
         self
     }
 
@@ -1313,6 +1336,7 @@ where
                 hovered: None,
                 hovered_handle: None,
                 hover_fades: HashMap::new(),
+                guides: None,
                 focus_visible: false,
                 active: false,
                 type_ahead: String::new(),
@@ -1882,6 +1906,22 @@ where
             combined_state.tree_state.active = cursor.is_over(bounds);
         }
 
+        // The faint guides come and go with the cursor, as VS Code's do: the
+        // tree reads as a plain list until you reach for it.
+        if let Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) = event {
+            let over = cursor.is_over(bounds) && cursor.is_over(*viewport);
+            let guides = combined_state.tree_state.guides.get_or_insert_with(|| {
+                Animation::new(false)
+                    .duration(GUIDE_FADE)
+                    .easing(Easing::EaseOut)
+            });
+
+            if guides.value() != over {
+                guides.go_mut(over, Instant::now());
+                shell.request_redraw();
+            }
+        }
+
         if self.sticky_parents
             && let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
         {
@@ -2082,7 +2122,6 @@ where
                                 start_position: position,
                                 branch_ids: filtered_ids,
                                 primary_branch_id: branch.id,
-                                branch_bounds,
                                 click_offset,
                             });
 
@@ -2214,7 +2253,6 @@ where
                             combined_state.tree_state.drag_active = Some(DragActive {
                                 dragged_nodes: pending.branch_ids.clone(),
                                 primary_node: pending.primary_branch_id,
-                                drag_start_bounds: pending.branch_bounds,
                                 click_offset: pending.click_offset,
                                 current_position: position,
                                 drop_target: None,
@@ -2517,7 +2555,13 @@ where
                 // Hover fades only repaint; they never move anything.
                 let fades = &mut combined_state.tree_state.hover_fades;
                 fades.retain(|_, fade| fade.is_animating(now) || fade.value());
-                if fades.values().any(|fade| fade.is_animating(now)) {
+                if fades.values().any(|fade| fade.is_animating(now))
+                    || combined_state
+                        .tree_state
+                        .guides
+                        .as_ref()
+                        .is_some_and(|guides| guides.is_animating(now))
+                {
                     shell.request_redraw();
                 }
             }
@@ -2597,6 +2641,22 @@ where
 
         renderer.with_layer(*viewport, |renderer| {
             let mut y = bounds.y + self.padding.top;
+
+            // Guide lines are worked out here but drawn after the rows, so
+            // they show through a hovered or selected row as VS Code's do,
+            // rather than being painted over by its fill.
+            // (bounds, whether it is the active guide)
+            let mut guides: Vec<(Rectangle, bool)> = Vec::new();
+            // The selected rows' vertical spans, where guides switch to the
+            // selection's text color to keep showing against its fill.
+            let mut selected_spans: Vec<(f32, f32)> = Vec::new();
+            // How far the faint guides have faded in. The active guide does
+            // not fade: it shows where the focus is whether or not the cursor
+            // is over the tree.
+            let faint = state
+                .guides
+                .as_ref()
+                .map_or(0.0, |guides| guides.interpolate(0.0, 1.0, now));
 
             // Simulation pass: mirror the main draw loop's y-advancement exactly so that
             // connecting lines stay in sync with rows even while drop-preview ghost rows
@@ -2735,6 +2795,24 @@ where
                     }
                 }
 
+                // The guide for the focused row's branch is drawn stronger, as
+                // VS Code does: the row's own guide when it is an open parent,
+                // otherwise the guide of the parent it sits under. None while
+                // dragging, when the rows are not where they will end up.
+                let active_parent = state
+                    .focused
+                    .filter(|_| state.drag_active.is_none())
+                    .and_then(|focused| {
+                        if children_map.contains_key(&focused) {
+                            Some(focused)
+                        } else {
+                            branch_layout
+                                .iter()
+                                .find(|&&(id, ..)| id == focused)
+                                .and_then(|&(_, parent, ..)| parent)
+                        }
+                    });
+
                 // Draw a vertical spine from each parent's bottom to its last visible child's near-bottom
                 for (parent_id, child_ids) in &children_map {
                     let Some(last_child_id) = child_ids.last() else {
@@ -2770,20 +2848,18 @@ where
                         continue;
                     }
 
-                    if line_y_end > line_y_start {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle {
-                                    x: line_x - 0.5,
-                                    y: line_y_start,
-                                    width: 1.0,
-                                    height: line_y_end - line_y_start,
-                                },
-                                border: Border::default(),
-                                ..Default::default()
+                    let active = active_parent == Some(*parent_id);
+
+                    if self.lines && line_y_end > line_y_start && (active || faint > 0.0) {
+                        guides.push((
+                            Rectangle {
+                                x: line_x - 0.5,
+                                y: line_y_start,
+                                width: 1.0,
+                                height: line_y_end - line_y_start,
                             },
-                            tree_style.line_color,
-                        );
+                            active,
+                        ));
                     }
                 }
             }
@@ -2966,6 +3042,10 @@ where
                 let branch_height = state.branch_heights[i];
                 let branch_y = y;
 
+                if state.selected.contains(&id) {
+                    selected_spans.push((branch_y, branch_y + branch_height));
+                }
+
                 // Check if this branch is inside an animating subtree and should be clipped
                 let clip_parent: Option<usize> = active_clip_subtrees
                     .keys()
@@ -3139,7 +3219,7 @@ where
                                         hint_factor: None,
                                     },
                                     Point::new(
-                                        indent_x + ARROW_X_PAD,
+                                        indent_x + ARROW_W * 0.5,
                                         branch_y + (branch_height / 2.0),
                                     ),
                                     tree_style.arrow_color.scale_alpha(alpha.clamp(0.0, 1.0)),
@@ -3300,6 +3380,57 @@ where
                 y -= reduction;
             }
 
+            // Over the row fills, still under the rows' text: a layer draws
+            // its text after its quads.
+            for (bounds, active) in guides {
+                let (color, alpha) = if active {
+                    (tree_style.active_line_color, 1.0)
+                } else {
+                    (tree_style.line_color, faint)
+                };
+                // A selected row's fill can be the same shade as a guide, so
+                // where one crosses it the guide takes the selection's text
+                // color, which is chosen to read against that fill. It keeps
+                // the guide's own strength.
+                let on_selection = tree_style.selection_text.scale_alpha(color.a * alpha);
+                let color = color.scale_alpha(alpha);
+
+                let bottom = bounds.y + bounds.height;
+                let mut y = bounds.y;
+
+                while y < bottom {
+                    // The selected row covering `y`, if any, else the next one.
+                    let covering = selected_spans
+                        .iter()
+                        .find(|&&(top, end)| top <= y && y < end);
+                    let (to, segment_color) = match covering {
+                        Some(&(_, end)) => (end.min(bottom), on_selection),
+                        None => (
+                            selected_spans
+                                .iter()
+                                .map(|&(top, _)| top)
+                                .filter(|&top| top > y)
+                                .fold(bottom, f32::min),
+                            color,
+                        ),
+                    };
+
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                y,
+                                height: to - y,
+                                ..bounds
+                            },
+                            ..Default::default()
+                        },
+                        segment_color,
+                    );
+
+                    y = to;
+                }
+            }
+
             // Draw the pinned parent rows over everything scrolled under them.
             let pinned = self.pinned_rows(state, &ordered_indices, bounds, viewport);
 
@@ -3392,7 +3523,7 @@ where
                                     hint_factor: None,
                                 },
                                 Point::new(
-                                    indent_x + ARROW_X_PAD,
+                                    indent_x + ARROW_W * 0.5,
                                     pinned_row.y + pinned_row.height / 2.0,
                                 ),
                                 tree_style.arrow_color,
@@ -4014,7 +4145,7 @@ where
         &self,
         renderer: &mut Renderer,
         theme: &Theme,
-        style: &renderer::Style,
+        _style: &renderer::Style,
         cursor: mouse::Cursor,
     ) {
         // Overlays are drawn into the base layer, and a layer renders its text
@@ -4083,44 +4214,106 @@ where
                             .unwrap_or(0)
                     };
 
-                let branch_bounds = Rectangle {
-                    x: drag_bounds.x,
-                    y: drag_bounds.y,
-                    width: combined_state
-                        .tree_state
-                        .drag_active
-                        .as_ref()
-                        .unwrap()
-                        .drag_start_bounds
-                        .width,
-                    height: branch_height,
-                };
-
-                // Draw the branch background with decorations
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: branch_bounds,
-                        border: Border {
-                            color: tree_style.selection_border.scale_alpha(0.9),
-                            width: 2.0,
-                            radius: Radius::from(2.0),
-                        },
-                        ..Default::default()
-                    },
-                    tree_style.selection_background.scale_alpha(0.9),
-                );
-
-                // Draw the content
                 let indent_x =
                     self.tree_handle.padding.left + (effective_depth as f32 * self.tree_handle.indent);
                 let content_x = indent_x + ARROW_W + CONTENT_GAP;
-                let translation = Vector::new(
-                    (drag_bounds.x + content_x) - self.layout.bounds().x,
-                    drag_bounds.y - self.layout.bounds().y,
-                );
+                let content_width = combined_state
+                    .tree_state
+                    .branch_widths
+                    .get(primary_index)
+                    .copied()
+                    .unwrap_or(0.0);
+
+                // The lifted row is drawn as the row itself, picked up: the
+                // same rounded selection shape the tree draws in place, hugging
+                // its chevron and content rather than spanning the tree, and
+                // casting a shadow so it reads as above the rows it passes.
+                let left = (indent_x - tree_style.row_inset).max(tree_style.row_inset);
+                let card = Rectangle {
+                    x: drag_bounds.x + left,
+                    y: drag_bounds.y,
+                    width: content_x + content_width + self.tree_handle.padding.right - left,
+                    height: branch_height,
+                };
+                let radius = Radius::from(tree_style.row_radius);
+                let lifted = |bounds: Rectangle, shadow: f32| renderer::Quad {
+                    bounds,
+                    border: Border {
+                        color: tree_style.selection_border,
+                        width: 1.0,
+                        radius,
+                    },
+                    shadow: iced::Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, shadow),
+                        offset: Vector::new(0.0, 3.0),
+                        blur_radius: 10.0,
+                    },
+                    ..Default::default()
+                };
+
+                // More than one row is moving: a second card peeks out from
+                // behind the first, the way a stack of files does.
+                if self.dragged_indices.len() > 1 {
+                    renderer.fill_quad(
+                        lifted(card + Vector::new(4.0, 4.0), 0.12),
+                        tree_style.selection_background,
+                    );
+                }
+
+                renderer.fill_quad(lifted(card, 0.22), tree_style.selection_background);
+
+                let branch_has_children = self
+                    .tree_handle
+                    .branches
+                    .get(primary_index)
+                    .is_some_and(|b| b.has_children);
+
+                // A parent keeps its chevron, closed, so it is clear the
+                // children are coming along with it.
+                if branch_has_children {
+                    renderer.fill_text(
+                        iced::advanced::Text {
+                            content: lucide::Icon::ChevronRight.character().to_string(),
+                            bounds: Size::new(ARROW_W, branch_height),
+                            size: Pixels(ARROW_W),
+                            font: lucide::FONT,
+                            align_x: Alignment::Center,
+                            align_y: iced::alignment::Vertical::Center,
+                            line_height: iced::advanced::text::LineHeight::default(),
+                            shaping: iced::advanced::text::Shaping::Basic,
+                            wrapping: iced::advanced::text::Wrapping::default(),
+                            ellipsis: iced::advanced::text::Ellipsis::None,
+                            hint_factor: None,
+                        },
+                        Point::new(
+                            drag_bounds.x + indent_x + ARROW_W * 0.5,
+                            drag_bounds.y + branch_height / 2.0,
+                        ),
+                        tree_style.selection_text,
+                        self.viewport,
+                    );
+                }
+
+                // Draw the content where the row would: aligned within the
+                // row's height the way layout aligns it, not pinned to its top.
+                let content = self.layout.bounds();
+                let mut cell = Rectangle {
+                    x: drag_bounds.x + content_x,
+                    y: drag_bounds.y,
+                    ..content
+                };
+                if let Some(branch) = self.tree_handle.branches.get(primary_index) {
+                    align(
+                        &mut cell,
+                        branch.align_x,
+                        branch.align_y,
+                        Size::new(content_width, branch_height),
+                    );
+                }
+                let translation = cell.position() - content.position();
 
                 let transparent_style = renderer::Style {
-                    text_color: style.text_color.scale_alpha(0.9),
+                    text_color: tree_style.selection_text,
                 };
 
                 renderer.with_translation(translation, |renderer| {
@@ -4499,8 +4692,15 @@ pub struct Style {
     pub focus_border: Color,
     /// Arrow color
     pub arrow_color: Color,
-    /// Line color for connecting lines
+    /// Color of the guide lines that join children to their parent. Kept
+    /// faint: it is structure, not content. They fade in while the cursor is
+    /// over the tree and out when it leaves. Translucent colors work best, as
+    /// they still show where a guide crosses a selected or hovered row.
     pub line_color: Color,
+    /// Color of the one guide line for the focused row's branch, drawn over
+    /// [`line_color`](Self::line_color) so it is clear which parent the focused
+    /// row belongs to.
+    pub active_line_color: Color,
     /// Drop indicator color - Accept
     pub accept_drop_indicator_color: Color,
     /// Drop indicator color - Deny
@@ -4524,7 +4724,8 @@ impl Default for Style {
             selection_border: Color::from_rgb(0.0, 0.5, 1.0),
             focus_border: Color::from_rgba(0.0, 0.5, 1.0, 0.5),
             arrow_color: Color::from_rgb(0.3, 0.3, 0.3),
-            line_color: Color::from_rgba(0.0, 0.0, 0.0, 0.12),
+            line_color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+            active_line_color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
             accept_drop_indicator_color: Color::from_rgb(0.0, 0.8, 0.0),
             deny_drop_indicator_color: Color::from_rgb(1.0, 0.0, 0.0),
             sticky_background: Color::WHITE,
@@ -4555,7 +4756,10 @@ impl Catalog for iced::Theme {
                 selection_border: palette.primary.base.color,
                 focus_border: palette.primary.base.color,
                 arrow_color: palette.background.base.text.scale_alpha(0.7),
-                line_color: palette.background.strong.color,
+                // Translucent text rather than a background shade, so the
+                // guides still show where they cross a selected row.
+                line_color: palette.background.base.text.scale_alpha(0.22),
+                active_line_color: palette.background.base.text.scale_alpha(0.6),
                 accept_drop_indicator_color: palette.primary.strong.color,
                 deny_drop_indicator_color: palette.danger.strong.color,
                 sticky_background: palette.background.base.color,

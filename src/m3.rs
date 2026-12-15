@@ -347,7 +347,10 @@ pub mod tree {
             focus_border: s.secondary,
 
             arrow_color: s.on_surface_variant,
-            line_color: s.outline_variant,
+            // Guides are translucent `on_surface_variant`, so they still show where
+            // they cross a selected row; the focused branch's guide is the full role.
+            line_color: with_alpha(s.on_surface_variant, 0.35),
+            active_line_color: s.on_surface_variant,
 
             accept_drop_indicator_color: s.primary,
             deny_drop_indicator_color: s.error,
