@@ -58,6 +58,15 @@
 //! buttons at full strength over a half-drawn panel. The backdrop *is* faded —
 //! it is a plain quad this widget draws itself, with no children to disagree
 //! with it.
+//!
+//! Closing is not opening in reverse. A surface that cannot fade can only sit
+//! there at full strength and then vanish, and by then the application has
+//! usually dropped what it was showing, so what lingers is an empty box. The
+//! surface therefore leaves at once and only the backdrop fades out. A
+//! [`sheet`] is the exception: it has an edge to roll back into, so it does.
+//!
+//! A closing layer is also drawn beneath the open ones, so replacing one modal
+//! with another never leaves the old one over the new.
 
 use iced::Widget as _;
 use iced::advanced::text;
@@ -1001,6 +1010,12 @@ where
     Theme: Catalog,
     Renderer: iced::advanced::Renderer + text::Renderer,
 {
+    /// Whether the surface itself is on screen, rather than just the backdrop
+    /// it left behind. See the module documentation on motion.
+    fn has_surface(&self) -> bool {
+        !self.is_closing || self.stretch
+    }
+
     /// Reports that the user asked to close the layer.
     fn dismiss(&self, shell: &mut Shell<'_, Message>) {
         if let Some(message) = self.on_dismiss {
@@ -1204,6 +1219,10 @@ where
     /// Lays the surface out within the window, into `surface` and
     /// `content_layout`.
     fn layout(&mut self, renderer: &Renderer) {
+        if !self.has_surface() {
+            return;
+        }
+
         let bounds = self.window;
         let viewport = Rectangle::with_size(bounds);
 
@@ -1297,6 +1316,10 @@ where
                         self.progress,
                     ),
                 );
+            }
+
+            if !self.has_surface() {
+                return;
             }
 
             renderer.fill_quad(
@@ -1530,7 +1553,17 @@ where
         interaction
     }
 
+    fn index(&self) -> f32 {
+        // Below the default of 1.0 on the way out, so a layer that is opening
+        // is never covered by the one it replaces.
+        if self.is_closing { 0.5 } else { 1.0 }
+    }
+
     fn operate(&mut self, renderer: &Renderer, operation: &mut dyn Operation) {
+        if !self.has_surface() {
+            return;
+        }
+
         self.content.operate(
             self.tree,
             self.content_layout,
@@ -1544,6 +1577,10 @@ where
         &'a mut self,
         renderer: &Renderer,
     ) -> Vec<overlay::Element<'a, Message, Theme, Renderer>> {
+        if !self.has_surface() {
+            return Vec::new();
+        }
+
         let bounds = self.surface.bounds();
 
         self.content.overlay(
@@ -1898,6 +1935,95 @@ mod tests {
         host.redraw();
 
         assert!(!host.has_overlay());
+    }
+
+    /// Content that records whether it was drawn.
+    struct Probe(std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl widget::Meta for Probe {}
+
+    impl Widget<(), Theme, ()> for Probe {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(&mut self, tree: &mut Tree, _renderer: &(), _limits: &Limits) {
+            tree.size = Size::new(50.0, 20.0);
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut (),
+            _theme: &Theme,
+            _style: &renderer::Style,
+            _layout: Layout,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+            self.0.set(true);
+        }
+    }
+
+    /// Opens a layer, closes it, and draws the frame in between.
+    ///
+    /// Returns whether the content was still drawn, and the overlay's index.
+    fn drawn_while_closing(
+        make: impl Fn(Probe) -> Layer<'static, (), Theme, ()>,
+    ) -> (bool, f32) {
+        let drawn = std::rc::Rc::new(std::cell::Cell::new(false));
+        let view = |is_open| -> Element<'static, (), Theme, ()> {
+            iced::Widget::boxed(make(Probe(drawn.clone())).open(is_open))
+        };
+        let mut host = Host {
+            element: view(true),
+            tree: Tree::new(&view(true)),
+        };
+        host.element.diff(&mut host.tree);
+        host.redraw();
+        std::thread::sleep(Duration::from_millis(40));
+        host.redraw();
+
+        host.element = view(false);
+        host.element.diff(&mut host.tree);
+        host.redraw();
+
+        let layout = Layout::new(host.tree.size);
+        let overlays = host.element.overlay(
+            &mut host.tree,
+            layout,
+            &(),
+            &Rectangle::with_size(HOST_BOUNDS),
+            Vector::ZERO,
+            HOST_BOUNDS,
+        );
+        let overlay = overlays.first().expect("a closing layer is still there");
+
+        drawn.set(false);
+        overlay.as_overlay().draw(
+            &mut (),
+            &Theme::Dark,
+            &renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        (drawn.get(), overlay.as_overlay().index())
+    }
+
+    /// The content is usually gone by the time a layer closes, so keeping the
+    /// surface around would show an empty box.
+    #[test]
+    fn a_closing_modal_leaves_only_its_backdrop() {
+        let (drawn, index) = drawn_while_closing(|probe| modal(probe, "Title"));
+
+        assert!(!drawn);
+        assert!(index < 1.0, "it must not cover the modal replacing it");
+    }
+
+    #[test]
+    fn a_closing_sheet_keeps_its_content_while_it_rolls_out() {
+        let (drawn, _) = drawn_while_closing(|probe| sheet(probe, Anchor::Right));
+
+        assert!(drawn);
     }
 
     /// A 200×100 window at (100, 100), the starting point for the drag tests.
